@@ -1644,7 +1644,13 @@ impl BrowserView {
             .await?;
         let created_target = created["tab"]["targetId"].as_str().map(str::to_owned);
         let opened = self
-            .finish_created_page(created, opts.tab_group_id, url, &before_tabs, creation_guard)
+            .finish_created_page(
+                created,
+                opts.tab_group_id,
+                url,
+                &before_tabs,
+                creation_guard,
+            )
             .await;
         if opened.is_err()
             && let Some(target) = created_target

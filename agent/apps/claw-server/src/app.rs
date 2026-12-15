@@ -629,15 +629,15 @@ mod tests {
                 session_complete_idle: Duration::from_secs(300),
                 mcp_transport_idle: Duration::from_secs(300),
                 session_retention: std::env::var("BROWSEROS_TAB_RETENTION_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .unwrap_or(Duration::from_secs(7_200)),
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(Duration::from_secs)
+                    .unwrap_or(Duration::from_secs(7_200)),
                 session_sweep_interval: std::env::var("BROWSEROS_SWEEP_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .unwrap_or(Duration::from_secs(60)),
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(Duration::from_secs)
+                    .unwrap_or(Duration::from_secs(60)),
                 replay_retention_days: 7,
                 dev_mode,
                 native: Default::default(),

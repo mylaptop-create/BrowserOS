@@ -405,10 +405,12 @@ impl PageManager {
                     collapse
                 } else if !tab.url.is_empty()
                     && tab.url != crate::pages::BLANK_URL
+                    && unmatched_url_tabs.get(&tab.url).is_some_and(|tabs| {
+                        tabs.len() == orphan_entries_by_url.get(&tab.url).map_or(0, Vec::len)
+                    })
                     && unmatched_url_tabs
                         .get(&tab.url)
-                        .is_some_and(|tabs| tabs.len() == orphan_entries_by_url.get(&tab.url).map_or(0, Vec::len))
-                    && unmatched_url_tabs.get(&tab.url).is_some_and(|tabs| !tabs.is_empty())
+                        .is_some_and(|tabs| !tabs.is_empty())
                 {
                     let order = unmatched_url_tabs
                         .get(&tab.url)
@@ -858,7 +860,9 @@ impl PageManager {
                     return Err(err);
                 }
                 self.drop_cached_session(&fresh).await;
-                let session_id = self.attach(fresh.target_id.clone(), page_id.clone()).await?;
+                let session_id = self
+                    .attach(fresh.target_id.clone(), page_id.clone())
+                    .await?;
                 return Ok(PageSession {
                     target_id: fresh.target_id,
                     session_id: session_id.clone(),
@@ -895,7 +899,8 @@ impl PageManager {
     pub(crate) async fn drop_cached_session(&self, info: &PageInfo) {
         let mut state = self.state.lock().await;
         state.sessions.remove(&info.target_id);
-    }    pub async fn get_active(&self) -> Result<Option<PageInfo>, CoreError> {
+    }
+    pub async fn get_active(&self) -> Result<Option<PageInfo>, CoreError> {
         self.ensure_connected().await?;
         let root = ProtocolSession::root(self.cdp.clone());
         let result: browser::GetActiveTabResult =
@@ -1530,7 +1535,9 @@ impl PageManager {
             // instantiates it. The first attempt keeps the strict focus policy
             // (agent-created pages only); the retry — which only runs after that
             // failed — may activate whenever a tab id is known.
-            if (owned || attempt > 0) && let Some(tab_id) = tab_id {
+            if (owned || attempt > 0)
+                && let Some(tab_id) = tab_id
+            {
                 let activation_root = root.clone();
                 let _ = tokio::time::timeout(timeouts::TAB_ACTIVATION_TIMEOUT, async move {
                     let _: Result<Value, CoreError> = activation_root
@@ -1591,8 +1598,9 @@ impl PageManager {
         let (session_id, session) = match ready {
             Some(pair) => pair,
             None => {
-                return Err(last_err
-                    .unwrap_or(CoreError::Cdp(browseros_cdp::CdpError::SessionGone)));
+                return Err(
+                    last_err.unwrap_or(CoreError::Cdp(browseros_cdp::CdpError::SessionGone))
+                );
             }
         };
         // No `Runtime.enable`: with it on, every console call the page makes serializes its
