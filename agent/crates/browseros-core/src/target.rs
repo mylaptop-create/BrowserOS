@@ -1881,7 +1881,7 @@ impl BrowserView {
         // refused (entry swap, unloadable URL) keeps the strict readback, so a
         // pre-load replacement is never adopted here.
         let page = match &load {
-            Ok(_) => access.fresh().await.unwrap_or(page),
+            Ok(_) => access.fresh_after_load().await.unwrap_or(page),
             Err(_) => match access.fresh().await {
                 Ok(fresh) => fresh,
                 Err(_) => {

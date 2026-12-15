@@ -66,6 +66,11 @@ struct Fixture {
     /// Fails every tab read once a tab is created, so the creation reply cannot be checked.
     fail_tab_reads_after_create: bool,
     tab_reads_failing: bool,
+    /// D5 pair-swap fake: next `Browser.createTab` commits these tabs but replies with
+    /// the preliminary `(tabId, targetId)` pair (the D4 H1 two-stage commit).
+    preliminary_create: Option<(i64, String, Vec<Value>)>,
+    /// D5: targets `Target.attachToTarget` must refuse as gone (dead preliminary tab).
+    dead_targets: Vec<String>,
 }
 struct Native {
     state: Mutex<Fixture>,
@@ -81,6 +86,12 @@ struct Native {
     creation_read_hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
     group_read_hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
     group_read_started: tokio::sync::Notify,
+    /// D7 fake: while armed, `Page.enable` does not answer until the tab has
+    /// been activated (`Browser.activateTab`) — models the GUI Chromium
+    /// background tab whose renderer starts only on activation (D7 raw-CDP
+    /// probe: attach replies, every session command then times out).
+    page_enable_hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    page_enable_released: std::sync::atomic::AtomicBool,
 }
 fn profile(id: &str, loaded: bool) -> Value {
     let mut value = json!({"browserProfileId":id,"name":id,"directory":format!("directory-{id}"),"loaded":loaded});
@@ -116,6 +127,8 @@ impl Native {
             creation_read_hold: Mutex::new(None),
             group_read_hold: Mutex::new(None),
             group_read_started: tokio::sync::Notify::new(),
+            page_enable_hold: Mutex::new(None),
+            page_enable_released: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(Fixture {
                 profiles: vec![
                     profile("eng", true),
@@ -156,6 +169,8 @@ impl Native {
                 drop_group_on_join: None,
                 fail_tab_reads_after_create: false,
                 tab_reads_failing: false,
+                preliminary_create: None,
+                dead_targets: Vec::new(),
             }),
         })
     }
@@ -385,6 +400,16 @@ impl Native {
                     .get("url")
                     .cloned()
                     .unwrap_or_else(|| json!("about:blank"));
+                if let Some((preliminary_id, preliminary_target, committed)) =
+                    state.preliminary_create.take()
+                {
+                    // D5 fake: the browser commits different tab(s) than the reply
+                    // describes (preliminary pair vs committed pair).
+                    state.tabs.extend(committed);
+                    created["tabId"] = json!(preliminary_id);
+                    created["targetId"] = json!(preliminary_target);
+                    return Ok(json!({"tab": created}));
+                }
                 state.tabs.push(created.clone());
                 if let Some(gone) = state.drop_group_on_create.clone() {
                     state
@@ -493,6 +518,13 @@ impl Native {
                 json!({"group":state.groups[index]})
             }
             "Target.attachToTarget" => {
+                if state
+                    .dead_targets
+                    .iter()
+                    .any(|target| target == params["targetId"].as_str().unwrap_or_default())
+                {
+                    return Err(CdpError::SessionGone);
+                }
                 if let Some(target) = state.replace_on_attach.pop_front() {
                     state.tabs[0]["targetId"] = json!(target);
                 }
@@ -649,6 +681,31 @@ impl Native {
             && params["targetId"]
                 .as_str()
                 .is_some_and(|id| id.starts_with("worker-"));
+        if method == "Browser.activateTab"
+            && !self.page_enable_released.swap(true, Ordering::SeqCst)
+        {
+            let hold = self
+                .page_enable_hold
+                .lock()
+                .unwrap_or_else(|err| panic!("fixture poisoned: {err}"))
+                .clone();
+            if let Some(hold) = hold {
+                hold.notify_waiters();
+            }
+        }
+        if method == "Page.enable" {
+            let hold = self
+                .page_enable_hold
+                .lock()
+                .unwrap_or_else(|err| panic!("fixture poisoned: {err}"))
+                .clone();
+            if let Some(hold) = hold {
+                while !self.page_enable_released.load(Ordering::SeqCst) {
+                    // Poll-recheck (50 ms) so a notify racing registration is never lost.
+                    let _ = tokio::time::timeout(Duration::from_millis(50), hold.notified()).await;
+                }
+            }
+        }
         let result = self.reply(expected, method, params, session);
         if method == "Browser.getProfiles" {
             let invalidate_epoch = std::mem::take(&mut self.lock().epoch_after_profiles);
@@ -3964,6 +4021,434 @@ async fn a_bound_view_opens_a_tab_on_blank_then_navigates_it() -> TestResult {
     opens_on_blank_then_navigates(bound, &native).await
 }
 
+/// D6 bound-hang regression (supersedes the D2 serialization expectation):
+/// the creation lock covers create → adopt → setup only, never the initial
+/// load. While the first open is held in its load (`Page.navigate` held by
+/// the fixture), a sibling bound open must still reach its own
+/// `Browser.createTab` and setup — the lock wait is unbounded, so holding
+/// the lock across a load convoys every parallel open behind the first
+/// load's settle/CDP stalls into a whole-batch hang (E5g: 60 s run timeout,
+/// zero fetches). Post-adopt swaps during the now-unlocked load are covered
+/// by the D5 committed-incarnation resolution and `fresh_after_load`'s
+/// tab-keyed adoption, not by serialization. Both opens complete live,
+/// with no tab closed.
+#[tokio::test]
+async fn parallel_bound_opens_create_during_a_siblings_load() -> TestResult {
+    let native = Native::new();
+    let bound = view(
+        native.clone(),
+        Some(WindowSelection::Working {
+            window_id: WindowId(11),
+        }),
+    )
+    .await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    *native
+        .dispatch_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(("Page.navigate".into(), release.clone()));
+
+    let first_view = bound.clone();
+    let first = tokio::spawn(async move {
+        first_view
+            .open_page("https://first-bound.test/", NewPageOptions::default())
+            .await
+    });
+    // The first open is inside its load: its navigation is held by the fixture.
+    tokio::time::timeout(Duration::from_secs(30), native.dispatch_started.notified()).await?;
+
+    let second_view = bound.clone();
+    let second = tokio::spawn(async move {
+        second_view
+            .open_page("https://second-bound.test/", NewPageOptions::default())
+            .await
+    });
+    // Give the sibling every chance to run ahead through validation, its
+    // scoped create (which lists) and setup while the first load is still
+    // held. The creation lock must already be released by then: it covers
+    // create → adopt → setup of the first open only, never its load.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let creates_while_first_loads = native.calls("Browser.createTab").len();
+
+    *native
+        .dispatch_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    // Wake whichever navigations are held (in the interleaving this guards
+    // against, the sibling's navigation is held by the same fixture hold).
+    for _ in 0..5 {
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let first_opened = match tokio::time::timeout(Duration::from_secs(30), first).await?? {
+        Ok(opened) => opened,
+        Err(err) => return Err(err.into()),
+    };
+    let second_opened = match tokio::time::timeout(Duration::from_secs(30), second).await?? {
+        Ok(opened) => opened,
+        Err(err) => return Err(err.into()),
+    };
+    assert_eq!(
+        creates_while_first_loads, 2,
+        "sibling bound creation was blocked behind the first open's load \
+         (creation lock held through load convoys parallel opens)"
+    );
+    assert!(
+        matches!(first_opened.load, Some(Ok(_))),
+        "{:?}",
+        first_opened.load
+    );
+    assert!(
+        matches!(second_opened.load, Some(Ok(_))),
+        "{:?}",
+        second_opened.load
+    );
+    assert_ne!(first_opened.page.page_id, second_opened.page.page_id);
+    assert!(
+        native.calls("Browser.closeTab").is_empty(),
+        "no handed-out bound tab was closed: {:?}",
+        native.calls("Browser.closeTab")
+    );
+    // Both handed-back ids still resolve to their own live incarnations.
+    for opened in [&first_opened, &second_opened] {
+        let fresh = bound.page(opened.page.page_id.clone()).await?;
+        assert_eq!(fresh.target_id, opened.page.target_id);
+        assert_eq!(fresh.tab_id, opened.page.tab_id);
+    }
+    Ok(())
+}
+
+/// A committed blank tab for the D5 preliminary-pair fake.
+fn blank_tab(id: i64, window: i64, profile: &str, target: &str) -> Value {
+    let mut value = tab(id, window, profile);
+    value["targetId"] = json!(target);
+    value["url"] = json!("about:blank");
+    value
+}
+
+async fn bound_window11(native: Arc<Native>) -> BrowserView {
+    view(
+        native,
+        Some(WindowSelection::Working {
+            window_id: WindowId(11),
+        }),
+    )
+    .await
+}
+
+/// D5 regression (D4 H1): `Browser.createTab` replies with a preliminary
+/// `(tabId, targetId)` pair while the browser commits a different tab. The
+/// bound open must resolve the committed incarnation before handout: handed
+/// id carries the committed pair, exactly one registry entry exists for the
+/// committed tab (no +1 duplicate), the load runs on the committed target,
+/// and nothing is closed.
+#[tokio::test]
+async fn bound_create_with_preliminary_reply_pair_adopts_committed_tab() -> TestResult {
+    let native = Native::new();
+    native.lock().preliminary_create =
+        Some((7, "prelim-A".into(), vec![blank_tab(8, 11, "eng", "tab-B")]));
+    let bound = bound_window11(native.clone()).await;
+    let opened = bound
+        .open_page("https://opened.test/", NewPageOptions::default())
+        .await?;
+    assert!(
+        matches!(opened.load, Some(Ok(_))),
+        "load on committed tab: {:?}",
+        opened.load
+    );
+    assert_eq!(opened.page.tab_id, TabId(8));
+    assert_eq!(opened.page.target_id.as_str(), "tab-B");
+    let navigations = native.calls("Page.navigate");
+    assert_eq!(navigations.len(), 1);
+    assert_eq!(
+        navigations[0].session.as_ref().map(|s| s.as_str()),
+        Some("session-tab-B")
+    );
+    let listed = bound.list_pages().await?.pages;
+    let committed: Vec<_> = listed
+        .iter()
+        .filter(|page| page.tab_id == TabId(8))
+        .collect();
+    assert_eq!(
+        committed.len(),
+        1,
+        "exactly one entry for the committed tab"
+    );
+    assert_eq!(committed[0].page_id, opened.page.page_id);
+    assert!(
+        listed.iter().all(|page| page.tab_id != TabId(7)),
+        "no registry entry remains for the preliminary tab"
+    );
+    assert!(
+        native.calls("Browser.closeTab").is_empty(),
+        "no tab was closed: {:?}",
+        native.calls("Browser.closeTab")
+    );
+    let fresh = bound.page(opened.page.page_id.clone()).await?;
+    assert_eq!(fresh.tab_id, TabId(8));
+    assert_eq!(fresh.target_id.as_str(), "tab-B");
+    Ok(())
+}
+
+/// D7 regression (bound hang, E5h/instrumented local run): the GUI browser
+/// commits a background tab whose renderer does not answer session commands
+/// (`Page.enable` never replies) until the tab is activated. The bound open
+/// must activate its agent-created tab before session setup, so the load
+/// reaches `Page.navigate` instead of hanging on the unanswered enable.
+/// Pre-fix this test times out bounded (no `Browser.activateTab` is sent);
+/// post-fix the wrapped pair-swap open completes live on the committed tab.
+#[tokio::test]
+async fn bound_create_with_committed_tab_activates_before_session_setup() -> TestResult {
+    let native = Native::new();
+    native.lock().preliminary_create =
+        Some((7, "prelim-A".into(), vec![blank_tab(8, 11, "eng", "tab-B")]));
+    *native
+        .page_enable_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(tokio::sync::Notify::new()));
+    let bound = bound_window11(native.clone()).await;
+    let opened = tokio::time::timeout(
+        Duration::from_secs(8),
+        bound.open_page("https://opened.test/", NewPageOptions::default()),
+    )
+    .await
+    .map_err(|_| "timed out: Page.enable unanswered (tab never activated)")??;
+    assert!(
+        matches!(opened.load, Some(Ok(_))),
+        "load on committed tab: {:?}",
+        opened.load
+    );
+    assert_eq!(opened.page.tab_id, TabId(8));
+    assert_eq!(opened.page.target_id.as_str(), "tab-B");
+    assert_eq!(native.calls("Page.navigate").len(), 1);
+    assert!(
+        !native.calls("Browser.activateTab").is_empty(),
+        "agent-created tab was activated before session setup"
+    );
+    Ok(())
+}
+
+/// D7 regression (parallel face): three parallel bound opens against the
+/// same never-answering-`Page.enable` fake must all complete once each
+/// open activates its tab during attach setup; pre-fix every open stalls
+/// in session setup and the bounded join times out.
+#[tokio::test]
+async fn parallel_bound_opens_activate_tabs_before_session_setup() -> TestResult {
+    let native = Native::new();
+    *native
+        .page_enable_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(tokio::sync::Notify::new()));
+    let bound = bound_window11(native.clone()).await;
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let view = bound.clone();
+        handles.push(tokio::spawn(async move {
+            view.open_page("https://opened.test/", NewPageOptions::default())
+                .await
+        }));
+    }
+    let mut opened_count = 0;
+    for handle in handles {
+        let opened = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .map_err(|_| "timed out: parallel Page.enable unanswered")??;
+        match opened {
+            Ok(opened) => {
+                assert!(matches!(opened.load, Some(Ok(_))), "{:?}", opened.load);
+                opened_count += 1;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    assert_eq!(opened_count, 3);
+    assert_eq!(native.calls("Page.navigate").len(), 3);
+    assert!(
+        native.calls("Browser.activateTab").len() >= 3,
+        "each parallel open activated its tab: {:?}",
+        native.calls("Browser.activateTab").len()
+    );
+    Ok(())
+}
+
+/// D5 regression (D4 attach-time swap): the reply pair is current through
+/// setup, then the tab pair is replaced while the load's attach is held and
+/// a watcher listing runs concurrently. The handed-back id must resolve to
+/// the committed incarnation (single registry entry, no +1 duplicate) even
+/// though the load itself was refused; nothing is closed.
+#[tokio::test]
+async fn bound_create_swap_during_load_with_concurrent_watcher_list() -> TestResult {
+    let native = Native::new();
+    let bound = bound_window11(native.clone()).await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    *native
+        .dispatch_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) =
+        Some(("Target.attachToTarget".into(), release.clone()));
+    let opening_view = bound.clone();
+    let opening = tokio::spawn(async move {
+        opening_view
+            .open_page("https://opened.test/", NewPageOptions::default())
+            .await
+    });
+    // The load's admission reaches attach and is held there (setup already passed).
+    tokio::time::timeout(Duration::from_secs(30), native.dispatch_started.notified()).await?;
+    // Mid-load pair swap: preliminary tab 5 is replaced by committed tab 8.
+    {
+        let mut state = native.lock();
+        state.tabs.retain(|tab| tab["tabId"] != 5);
+        state.tabs.push(blank_tab(8, 11, "eng", "tab-B"));
+    }
+    // A watcher listing runs concurrently with the held load (listings take no lock).
+    let _ = bound.list_pages().await?;
+    *native
+        .dispatch_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    for _ in 0..5 {
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let opened = match tokio::time::timeout(Duration::from_secs(30), opening).await?? {
+        Ok(opened) => opened,
+        Err(err) => return Err(err.into()),
+    };
+    assert!(
+        matches!(opened.load, Some(Err(_))),
+        "admission on the dead preliminary target refused the load: {:?}",
+        opened.load
+    );
+    assert!(
+        native.calls("Page.navigate").is_empty(),
+        "navigation was never sent to the dead target"
+    );
+    assert_eq!(opened.page.tab_id, TabId(8));
+    assert_eq!(opened.page.target_id.as_str(), "tab-B");
+    let listed = bound.list_pages().await?.pages;
+    let committed: Vec<_> = listed
+        .iter()
+        .filter(|page| page.tab_id == TabId(8))
+        .collect();
+    assert_eq!(
+        committed.len(),
+        1,
+        "single registry entry for committed tab"
+    );
+    assert_eq!(committed[0].page_id, opened.page.page_id);
+    assert!(
+        native.calls("Browser.closeTab").is_empty(),
+        "no tab was closed: {:?}",
+        native.calls("Browser.closeTab")
+    );
+    let fresh = bound.page(opened.page.page_id.clone()).await?;
+    assert_eq!(fresh.tab_id, TabId(8));
+    assert_eq!(fresh.target_id.as_str(), "tab-B");
+    Ok(())
+}
+
+/// D5 safety (adapted to the fixture's refresh-to-cache behaviour): the
+/// preliminary tab genuinely dies (nothing committed, attach refused) and a
+/// decoy blank that existed *before* the create sits in the same window.
+/// Resolution must refuse: the handed snapshot stays the preliminary
+/// incarnation (decoy never adopted), the load error is surfaced, and the
+/// decoy is untouched. (The sketch's open-`Err`+close shape is not
+/// fixture-realizable: setup `fresh()` still resolves the cached
+/// preliminary entry, so refusal lands in the load, not setup.)
+#[tokio::test]
+async fn bound_create_genuine_death_never_adopts_decoy_blank() -> TestResult {
+    let native = Native::new();
+    {
+        let mut state = native.lock();
+        state.tabs.push(blank_tab(9, 11, "eng", "target-9"));
+        state.preliminary_create = Some((7, "prelim-A".into(), Vec::new()));
+        state.dead_targets = vec!["prelim-A".into()];
+    }
+    let bound = bound_window11(native.clone()).await;
+    let opened = bound
+        .open_page("https://opened.test/", NewPageOptions::default())
+        .await?;
+    assert!(
+        matches!(opened.load, Some(Err(_))),
+        "load on the dead preliminary target failed: {:?}",
+        opened.load
+    );
+    assert_eq!(opened.page.tab_id, TabId(7));
+    assert_eq!(opened.page.target_id.as_str(), "prelim-A");
+    let decoy = bound
+        .session
+        .pages
+        .get_info_by_tab(TabId(9))
+        .await
+        .ok_or("decoy blank missing from registry")?;
+    assert_ne!(decoy.page_id, opened.page.page_id, "decoy was not adopted");
+    assert!(
+        native
+            .lock()
+            .tabs
+            .iter()
+            .any(|tab| tab["tabId"] == 9 && tab["targetId"] == "target-9"),
+        "decoy blank untouched in the browser"
+    );
+    assert!(
+        native.calls("Browser.closeTab").is_empty(),
+        "no tab was closed: {:?}",
+        native.calls("Browser.closeTab")
+    );
+    Ok(())
+}
+
+/// D5 safety: two new blank candidates appear post-create and neither
+/// matches the reply tabId. Resolution must refuse (ambiguous): handed
+/// snapshot stays preliminary, neither candidate is adopted under the
+/// handed id, and nothing is closed.
+#[tokio::test]
+async fn bound_create_ambiguous_pair_candidates_refused() -> TestResult {
+    let native = Native::new();
+    {
+        let mut state = native.lock();
+        state.preliminary_create = Some((
+            7,
+            "prelim-A".into(),
+            vec![
+                blank_tab(8, 11, "eng", "tab-B"),
+                blank_tab(9, 11, "eng", "tab-C"),
+            ],
+        ));
+        state.dead_targets = vec!["prelim-A".into()];
+    }
+    let bound = bound_window11(native.clone()).await;
+    let opened = bound
+        .open_page("https://opened.test/", NewPageOptions::default())
+        .await?;
+    assert!(
+        matches!(opened.load, Some(Err(_))),
+        "load on the dead preliminary target failed: {:?}",
+        opened.load
+    );
+    assert_eq!(opened.page.tab_id, TabId(7));
+    assert_eq!(opened.page.target_id.as_str(), "prelim-A");
+    for candidate in [TabId(8), TabId(9)] {
+        let entry = bound
+            .session
+            .pages
+            .get_info_by_tab(candidate)
+            .await
+            .ok_or("candidate missing from registry")?;
+        assert_ne!(
+            entry.page_id, opened.page.page_id,
+            "ambiguous candidate {candidate:?} must never be adopted"
+        );
+    }
+    assert!(
+        native.calls("Browser.closeTab").is_empty(),
+        "no tab was closed: {:?}",
+        native.calls("Browser.closeTab")
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_tab_opened_on_blank_needs_no_navigation() -> TestResult {
     let native = Native::new();
@@ -4044,6 +4529,62 @@ async fn a_bound_view_never_loads_or_adopts_a_replaced_tab() -> TestResult {
     )
     .await;
     a_replaced_tab_is_not_loaded_or_adopted(bound, &native).await
+}
+
+/// Issue 3 (agent08 race, W2-17 semantics): a registry prune/re-list of this
+/// tab mid-load must not lose the incarnation — `fresh_during_load` falls back
+/// to the creation snapshot while the tab is missing and re-registers the same
+/// incarnation under the original page id when it reappears; a genuine target
+/// swap is refused by both during-load entry admission and strict `fresh()`,
+/// and adopted only by the exit re-resolution (`fresh_after_load`).
+#[tokio::test]
+async fn during_load_admission_reregisters_a_pruned_incarnation_and_adopts_only_at_exit()
+-> TestResult {
+    let native = Native::new();
+    let view = unbound_view(&native);
+    let page = page_id(&view, 1).await?;
+    let info = view.page(page.clone()).await?;
+    let access = Arc::new(PageAccess::new(view.clone(), info.clone()));
+
+    // The tab vanishes from the native inventory (prune race): the during-load
+    // check hands back the creation snapshot instead of `UnknownPage`, while
+    // strict `fresh()` still reports the page unknown.
+    native.lock().tabs.retain(|tab| tab["tabId"] != 1);
+    let fell_back = access.fresh_during_load().await?;
+    assert_eq!(fell_back.page_id, info.page_id);
+    assert_eq!(fell_back.target_id, info.target_id);
+    assert!(matches!(
+        access.fresh().await,
+        Err(CoreError::UnknownPage(_))
+    ));
+
+    // The same incarnation reappears: re-registered under the original page id,
+    // so the strict read resolves again with the same target.
+    native.lock().tabs.push(tab(1, 11, "eng"));
+    let restored = access.fresh_during_load().await?;
+    assert_eq!(restored.page_id, info.page_id);
+    assert_eq!(restored.target_id, info.target_id);
+    assert_eq!(view.page(page.clone()).await?.target_id, info.target_id);
+
+    // A genuine swap (same tab, replacement target): refused during the load
+    // and by strict `fresh()`, adopted only at load exit.
+    for tab in &mut native.lock().tabs {
+        if tab["tabId"] == 1 {
+            tab["targetId"] = json!("replacement-target");
+        }
+    }
+    assert!(matches!(
+        access.fresh_during_load().await,
+        Err(CoreError::Target(TargetError::PageTargetChanged(_)))
+    ));
+    assert!(matches!(
+        access.fresh().await,
+        Err(CoreError::Target(TargetError::PageTargetChanged(_)))
+    ));
+    let adopted = access.fresh_after_load().await?;
+    assert_eq!(adopted.page_id, info.page_id);
+    assert_eq!(adopted.target_id.as_str(), "replacement-target");
+    Ok(())
 }
 
 #[test]
