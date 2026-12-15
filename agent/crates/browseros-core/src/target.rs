@@ -1675,7 +1675,7 @@ impl BrowserView {
         tab_group_id: Option<String>,
         url: &str,
         before_tabs: &BTreeSet<TabId>,
-        mut creation_guard: tokio::sync::MutexGuard<'_, ()>,
+        creation_guard: tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<OpenedPage, CoreError> {
         let guard = self
             .epoch_guard()?

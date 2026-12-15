@@ -8,6 +8,17 @@ pub const CDP_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CDP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CONNECT_MAX_RETRIES: usize = 3;
 pub const RECONNECT_MAX_RETRIES: usize = 3;
+/// How long best-effort activation of a just-created agent tab may wait
+/// (D7): a root-level `Browser.activateTab` answers at browser level; the
+/// bound only stops an exotic browser from stalling attach on it.
+pub const TAB_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long session setup (`Page.enable` / `DOM.enable`) on a freshly
+/// attached target may wait for the renderer to answer (D7). The GUI
+/// browser defers renderer start for background-created tabs until the
+/// tab is activated, so an unanswered enable means a dead-or-dormant
+/// session, not a slow one: fail in seconds (as `SessionGone`, so a
+/// navigation retries attach once) instead of outwaiting the caller.
+pub const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WAIT_FOR_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WAIT_FOR_CONNECTION_POLL: Duration = Duration::from_millis(50);
 /// How many times to ask a freshly created tab for its info before giving up.
