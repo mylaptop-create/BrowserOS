@@ -91,9 +91,6 @@ pub struct AppState {
     /// Where a release build reads whether ultrafast is on sale; `None` sells without asking.
     pub plan_offer: Option<crate::services::plan_offer::FlagSource>,
     pub shutdown: ShutdownHandle,
-    /// This process's boot id, minted at startup and stamped on results so a
-    /// client can tell a server restart from a lost page (see `api::mcp::result_stamp`).
-    pub server_boot_id: Arc<str>,
     /// How the data this server opened compares to the schema this build knows, published on
     /// `/system/info` so the app can prompt an update when the database is ahead of the server.
     pub migration: MigrationOutcome,
@@ -314,15 +311,9 @@ impl AppState {
             tab_activity.clone(),
         ));
         let captcha = crate::services::captcha::CaptchaService::from_env(config.mode);
-        // Durable across restarts (atomic JSON in the BrowserClaw dir):
-        // pending records reload on boot and expire there if past deadline.
-        let help = Arc::new(crate::services::help::HelpRegistry::with_parts(
-            HELP_MAX_WAIT,
-            std::sync::Arc::new(neo_takeover::human_help::JsonFileHumanHelpStore::new(
-                config.browserclaw_dir.join("human-help.json"),
-            )),
-            std::sync::Arc::new(neo_takeover::human_help::SystemClock),
-        ));
+        // One registry for the process: human-help requests stay reachable
+        // across MCP session disconnects for HELP_MAX_WAIT (PR #4043 design).
+        let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
         // SDK input cannot yield the catalog's overlay shield. A pursue handback must
         // leave the tab ready for the next Playwright run.
         let page_hold = PageHoldService::new(
@@ -401,7 +392,6 @@ impl AppState {
             decisions,
             plan_offer: None,
             shutdown,
-            server_boot_id: Arc::from(crate::api::mcp::result_stamp::mint_boot_id().as_str()),
             migration,
         })
     }
