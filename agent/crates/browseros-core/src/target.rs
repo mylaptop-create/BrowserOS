@@ -267,6 +267,39 @@ fn default_capture_error(error: CoreError) -> TargetError {
     }
 }
 
+/// Readiness refresh for a just-created bound tab, retried briefly while a
+/// concurrent listing's rewrite (placement reported incompletely, target
+/// mid-swap, entry momentarily pruned) is still settling — the bound analogue
+/// of the unbound creation readback poll. Only those transient incarnation
+/// errors retry: a genuine replacement fails every attempt and still surfaces
+/// as `PageTargetChanged` after the bounded tries, and epoch/scope failures
+/// (profile gone, window out of scope is placement-transient only when it is
+/// the creation's own scope admission on a not-yet-complete reply) return at
+/// once. Nothing is adopted here: admission still keys on the creation's tab
+/// and target until the load's own exit re-resolution.
+async fn fresh_creation_ready(access: &PageAccess) -> Result<PageInfo, CoreError> {
+    const ATTEMPTS: usize = 5;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match access.fresh().await {
+            Ok(info) => return Ok(info),
+            Err(err) => {
+                let transient = matches!(
+                    err,
+                    CoreError::Target(TargetError::PageTargetChanged(_))
+                        | CoreError::Target(TargetError::PageOutOfScope(_))
+                        | CoreError::UnknownPage(_)
+                );
+                if !transient || attempt >= ATTEMPTS {
+                    return Err(err);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
 impl BrowserView {
     /// Admits one call. Precedence: an explicit saved binding, then (with no binding) the
     /// browser's original Default profile; both run through the same scoped execution. Natives
@@ -406,6 +439,89 @@ impl BrowserView {
             let _ = view.validate_live().await;
         }
         view
+    }
+    /// D5 committed-incarnation resolution for a just-created bound tab whose
+    /// create reply described a preliminary `(tabId, targetId)` pair that the
+    /// browser replaced before handout (D4 H1 two-stage commit). Pair-change
+    /// only, by design: if the original tabId is still in the inventory this
+    /// returns `None` and the pinned strict checks decide — a same-tabId
+    /// target replacement stays refused (`a_bound_view_never_loads_or_adopts_
+    /// a_replaced_tab`, `bound_creation_origin_rejects_replacement_…`).
+    /// Otherwise the committed tab must be the unique blank tab, in matching
+    /// placement (fields a listing omits fall back to the creation reply),
+    /// whose tabId did not exist before this creation (`before_tabs`,
+    /// captured under the creation lock, which serializes bound creations).
+    /// Zero or multiple candidates refuse. A resolved incarnation is
+    /// collapsed under the original page id via
+    /// `restore_committed_incarnation`, retiring any +1 duplicate a listing
+    /// allocated for it.
+    async fn resolve_committed_creation(
+        &self,
+        original: &PageInfo,
+        before_tabs: &BTreeSet<TabId>,
+    ) -> Result<Option<PageInfo>, CoreError> {
+        let listed = self.session.pages.list().await?;
+        if listed.iter().any(|page| page.tab_id == original.tab_id) {
+            return Ok(None);
+        }
+        let compatible = |page: &PageInfo| {
+            (page.window_id.is_none()
+                || original.window_id.is_none()
+                || page.window_id == original.window_id)
+                && (page.browser_profile_id.is_none()
+                    || original.browser_profile_id.is_none()
+                    || page.browser_profile_id == original.browser_profile_id)
+                && (page.live_browser_context_id.is_none()
+                    || original.live_browser_context_id.is_none()
+                    || page.live_browser_context_id == original.live_browser_context_id)
+                && (page.url.is_empty() || page.url == crate::pages::BLANK_URL)
+                && !before_tabs.contains(&page.tab_id)
+        };
+        // D-v5: more than one plausible committed blank is normal. The GUI
+        // browser creates the tab, then replaces its (tabId, targetId) pair,
+        // and a concurrent listing can allocate the +1 duplicate while the
+        // committed tab is still registering. The D7 trace shows the listing
+        // rebinding the committed tab **under our own page id**
+        // (`2:tab…570` for original page 2, `5:tab…574` for original page 5),
+        // while a parallel sibling's committed blank appears under its own
+        // page id. So: prefer the candidate already bound to this page id; a
+        // lone candidate is still taken; anything else stays refused (never
+        // adopt a sibling's tab).
+        let candidates: Vec<&crate::pages::PageInfo> =
+            listed.iter().filter(|page| compatible(page)).collect();
+        let found = match candidates.len() {
+            0 => return Ok(None),
+            1 => candidates[0],
+            _ => match candidates
+                .iter()
+                .find(|page| page.page_id == original.page_id)
+            {
+                Some(own) => *own,
+                None => return Ok(None),
+            },
+        };
+        let mut merged = found.clone();
+        if merged.window_id.is_none() {
+            merged.window_id = original.window_id;
+        }
+        if merged.browser_profile_id.is_none() {
+            merged.browser_profile_id = original.browser_profile_id.clone();
+        }
+        if merged.live_browser_context_id.is_none() {
+            merged.live_browser_context_id = original.live_browser_context_id.clone();
+        }
+        if merged.url.is_empty() {
+            merged.url.clone_from(&original.url);
+        }
+        let committed = self
+            .session
+            .pages
+            .restore_committed_incarnation(PageInfo {
+                page_id: original.page_id.clone(),
+                ..merged
+            })
+            .await?;
+        Ok(Some(committed))
     }
     pub fn unbound(session: Arc<BrowserSession>, unbound_default_window: Option<WindowId>) -> Self {
         Self {
@@ -1431,14 +1547,27 @@ impl BrowserView {
                 return Err(cdp_policy::unsupported("Browser.createTab"));
             }
             opts.window_id = opts.window_id.or(self.unbound_default_window);
+            // The open-gate permit for this logical open is acquired inside
+            // `new_page_info`; do not pre-acquire here (double acquisition
+            // self-deadlocks at cap 1 — see `open_gate`'s lock-order contract).
             let (creation, fresh) = self.session.pages.new_page_info(opts).await?;
             let original = creation.original.clone();
-            self.retain_created_page(creation)?;
+            // The tab exists but no caller has it yet: a failure to retain or
+            // derive the creation view closes it again (agent34, Issue 12).
+            let creating_view = match self
+                .retain_created_page(creation.clone())
+                .and_then(|()| self.with_expected_created_page(&original))
+            {
+                Ok(view) => view,
+                Err(err) => {
+                    self.session.pages.close_created(&creation).await;
+                    return Err(err);
+                }
+            };
             // An unbound view resolves pages by ID, which would follow a reconciliation or a
             // reconnect onto another target. Load through the creation's own incarnation.
-            let creating_view = self.with_expected_created_page(&original)?;
             let access = Arc::new(PageAccess::new(creating_view, original));
-            return self.load_opened(fresh, access, url).await;
+            return self.load_opened(fresh, access, url, None).await;
         };
         scope.context()?;
         if opts
@@ -1464,6 +1593,48 @@ impl BrowserView {
         if let Some(group) = &opts.tab_group_id {
             self.validate_group(group, Some(window)).await?;
         }
+        // Outer Issue 7 cap first (see `open_gate`): one permit for this logical
+        // open, acquired after validation (which may list) and before the inner
+        // creation lock — the same permit -> creation -> state order as
+        // `new_page_info`. Keyed on the bound profile so fairness shares are
+        // per profile until transport-session identity reaches core. Held for
+        // the rest of this call, so it also bounds this branch's initial load.
+        let _open_permit = self
+            .session
+            .pages
+            .acquire_open_slot(scope.profile.browser_profile_id.as_str())
+            .await?;
+        // Serialize native creation against other views' creations on the shared
+        // browser (see `PageManager::lock_creation`): from `createTab` through
+        // adopt, committed-incarnation resolution and setup readiness, no other
+        // bound creation may interleave — the `before_tabs` candidate set and
+        // the adopt/retry decisions are only sound under that serialization.
+        // The guard is dropped as soon as setup succeeds, BEFORE the initial
+        // load (D6): holding it through the load (D2) convoys every parallel
+        // open behind the first load's settle/CDP round-trips on an unbounded
+        // lock wait, so one stalled load (e.g. an attach to a preliminary
+        // target mid-replacement on the GUI browser) hangs the whole batch
+        // past the run budget instead of failing one open (E5g hang face).
+        // Post-adopt swaps during the now-unlocked load are handled by the
+        // committed-incarnation resolution in `load_opened`'s error branch and
+        // `load_opened`'s tab-keyed adoption, not by serialization.
+        // Validation above (which may list) deliberately happens before the
+        // gate is taken. Lock order is unchanged: permit -> creation -> state
+        // (single acquisition order for every creation path; no step below
+        // re-takes the creation lock — refresh/list/group/load take only the
+        // state lock).
+        let creation_guard = self.session.pages.lock_creation().await;
+        // Tabs that existed before this creation (D5): committed-incarnation
+        // resolution may only adopt a blank tab whose id is absent here. Taken
+        // under the creation lock so a sibling bound creation cannot interleave
+        // a new tab into the candidate set; listings take only the state lock.
+        let before_tabs: BTreeSet<TabId> = self
+            .list_pages()
+            .await?
+            .pages
+            .iter()
+            .map(|page| page.tab_id)
+            .collect();
         let created = self
             .cdp(
                 "Browser.createTab",
@@ -1473,7 +1644,7 @@ impl BrowserView {
             .await?;
         let created_target = created["tab"]["targetId"].as_str().map(str::to_owned);
         let opened = self
-            .finish_created_page(created, opts.tab_group_id, url)
+            .finish_created_page(created, opts.tab_group_id, url, &before_tabs, creation_guard)
             .await;
         if opened.is_err()
             && let Some(target) = created_target
@@ -1503,65 +1674,236 @@ impl BrowserView {
         created: Value,
         tab_group_id: Option<String>,
         url: &str,
+        before_tabs: &BTreeSet<TabId>,
+        mut creation_guard: tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<OpenedPage, CoreError> {
         let guard = self
             .epoch_guard()?
             .ok_or_else(|| CoreError::Message("missing bound page epoch".into()))?;
-        let creation = self
+        // The browser already created the tab. Every failure below happens
+        // before the page reaches a caller, so each one closes the tab again
+        // instead of leaving an ownerless about:blank behind (agent34,
+        // Issue 12) — but only once the tab is provably not adoptable: an
+        // adoption refused because a concurrent listing registered this tab
+        // under its live (post-swap) target is retried by tab id and the live
+        // tab is adopted, never closed.
+        let creation = match self
             .session
             .pages
-            .adopt_created(created["tab"].clone(), crate::pages::BLANK_URL, guard)
-            .await?;
-        self.retain_created_page(creation.clone())?;
-        // Seed the capability from the native create reply BEFORE its first refresh. Asking
-        // page_access(PageId) here would adopt a replacement reconciled during that await.
-        let creating_view = self.with_expected_created_page(&creation.original)?;
-        let access = PageAccess::new(creating_view.clone(), creation.original);
-        if let Some(group) = tab_group_id {
-            let fresh = access.fresh().await?;
-            let joined = creating_view
-                .cdp(
-                    "Browser.addTabsToGroup",
-                    json!({"groupId":group,"tabIds":[fresh.tab_id.0]}),
-                    None,
-                )
-                .await;
-            if let Err(error) = joined {
-                // Chromium can drop the group between the admission check and the join, and
-                // then answers with a plain CDP error. Report that as the group being gone.
-                return Err(match self.validate_group(&group, None).await {
-                    Err(gone @ CoreError::Target(TargetError::GroupOutOfScope(_))) => gone,
-                    _ => error,
-                });
+            .adopt_created(
+                created["tab"].clone(),
+                crate::pages::BLANK_URL,
+                guard.clone(),
+            )
+            .await
+        {
+            Ok(creation) => creation,
+            Err(err) => {
+                let retried = if matches!(err, CoreError::Target(TargetError::PageTargetChanged(_)))
+                {
+                    self.session
+                        .pages
+                        .adopt_created_by_tab(created["tab"].clone(), guard)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                match retried {
+                    Some(creation) => creation,
+                    None => {
+                        // Release the creation lock before the close send
+                        // (W2-14 merge note): holding it across the send is
+                        // deadlock-free (closeTab never takes creation_lock)
+                        // but needlessly stalls other creations behind a CDP
+                        // round-trip.
+                        drop(creation_guard);
+                        if let Some(target_id) = created["tab"]["targetId"].as_str() {
+                            let _: Result<Value, CoreError> = self
+                                .cdp("Browser.closeTab", json!({"targetId": target_id}), None)
+                                .await;
+                        }
+                        return Err(err);
+                    }
+                }
             }
+        };
+        // D5: if the browser committed a different tab than the reply
+        // described (preliminary pair replaced), resolve it *before* the
+        // receipt pins the preliminary incarnation below. Resolution errors
+        // fall through unchanged: the strict setup path surfaces the typed
+        // failure (and close-on-fail) exactly as before.
+        let creation = match self
+            .resolve_committed_creation(&creation.original, &before_tabs)
+            .await
+        {
+            Ok(Some(committed)) => PageCreation {
+                original: committed,
+                guard: creation.guard.clone(),
+            },
+            _ => creation,
+        };
+        // Seed the capability from the adopted creation BEFORE its first refresh. Asking
+        // page_access(PageId) here would adopt a replacement reconciled during that await.
+        let setup = async {
+            self.retain_created_page(creation.clone())?;
+            let creating_view = self.with_expected_created_page(&creation.original)?;
+            let access = PageAccess::new(creating_view.clone(), creation.original.clone());
+            if let Some(group) = &tab_group_id {
+                let fresh = fresh_creation_ready(&access).await?;
+                let joined = creating_view
+                    .cdp(
+                        "Browser.addTabsToGroup",
+                        json!({"groupId":group,"tabIds":[fresh.tab_id.0]}),
+                        None,
+                    )
+                    .await;
+                if let Err(error) = joined {
+                    // Chromium can drop the group between the admission check and the join, and
+                    // then answers with a plain CDP error. Report that as the group being gone.
+                    let mapped = match self.validate_group(group, None).await {
+                        Err(gone @ CoreError::Target(TargetError::GroupOutOfScope(_))) => gone,
+                        _ => error,
+                    };
+                    Err::<(), CoreError>(mapped)?;
+                }
+            }
+            let settled = fresh_creation_ready(&access).await?;
+            Ok::<_, CoreError>((settled, access))
         }
-        let settled = access.fresh().await?;
-        self.load_opened(settled, Arc::new(access), url).await
+        .await;
+        let (settled, access) = match setup {
+            Ok(ready) => ready,
+            Err(err) => {
+                // Release the creation lock before the close send, as above.
+                drop(creation_guard);
+                self.session.pages.close_created(&creation).await;
+                return Err(err);
+            }
+        };
+        // D6: setup is settled and the incarnation is pinned by the creation
+        // receipt. By default the creation lock is released before the load, so
+        // sibling creations run concurrently with it (that is the design the
+        // suite pins). On a GUI-launched browser with one window, measured live,
+        // a sibling creation inside that window *discards the loading tab*: five
+        // concurrent opens leave only the last two alive. `BROWSEROS_SERIAL_OPENS`
+        // holds the lock through the load instead, so each open is atomic — the
+        // queue is the price of reliability on that browser.
+        let serial_opens = std::env::var_os("BROWSEROS_SERIAL_OPENS").is_some();
+        // Both branches consume the guard: `None` releases it right here (the
+        // default, suite-pinned behaviour), `Some` holds it across the load.
+        let held_guard = if serial_opens {
+            Some(creation_guard)
+        } else {
+            drop(creation_guard);
+            None
+        };
+        // C3 stays parked: a bound open that fails keeps returning the page with
+        // `load: Some(Err(..))` exactly as before. Closing the created tab here
+        // would change the shape the safety tests pin ("nothing is closed"), so
+        // the leak stays with the janitor until a test-aware version lands.
+        let opened = self
+            .load_opened(settled, Arc::new(access), url, Some(before_tabs))
+            .await;
+        drop(held_guard);
+        opened
     }
 
     /// Loads `url` into a tab just opened on about:blank, reporting how the load went.
     ///
     /// `access` is seeded from the creation reply, never resolved anew by page ID: a tab
-    /// reconciled onto a new target meanwhile is neither navigated nor adopted. The load then
-    /// reports `PageTargetChanged`, and the page keeps the identity its creation returned.
+    /// reconciled onto a new target *before* the load starts is neither navigated nor
+    /// adopted. The load then reports `PageTargetChanged`, and the page keeps the
+    /// identity its creation returned. A replacement that lands *after* the navigation
+    /// was sent is adopted at exit by tab (the wait has already completed on the held
+    /// session), so the handed-back page id still resolves — to the incarnation the
+    /// tab now sits on.
     async fn load_opened(
         &self,
-        page: PageInfo,
+        mut page: PageInfo,
         access: Arc<PageAccess>,
         url: &str,
+        before_tabs: Option<&BTreeSet<TabId>>,
     ) -> Result<OpenedPage, CoreError> {
         if url.is_empty() || url == crate::pages::BLANK_URL {
             return Ok(OpenedPage { page, load: None });
         }
-        let load = self
+        // D-v5b (proved live): the GUI browser replaces the created tab's
+        // (tabId, targetId) pair moments after creation, and a navigation sent
+        // on the session attached to the preliminary pair dies with
+        // `no session with given id` / `No target with given id`. A follow-up
+        // navigate on an already-created tab always works, because it attaches
+        // a fresh session to the *committed* incarnation.
+        //
+        // D-v5c: doing that settle-list *before* every load churned the
+        // registry for parallel siblings (a sibling's own listing ran while we
+        // re-listed, dropping live page ids: `Unknown page`). So the happy
+        // path is untouched — one plain goto — and only a *failed* load pays
+        // for the second-call shape: list once (the browser's commit point),
+        // re-resolve the committed incarnation under the handed id, drop the
+        // stale cached session, and retry once on the live target.
+        //
+        // The retry runs **only** when resolution found a pair-changed
+        // committed tab. A same-tabId replacement (no candidates) keeps the
+        // strict refund: the load stays failed and nothing is navigated or
+        // adopted (`a_bound_view_never_loads_or_adopts_a_replaced_tab`).
+        let mut load = self
             .session
             .nav(page.page_id.clone())
             .with_access(access.clone())
             .goto(url)
             .await;
+        if load.is_err()
+            && let Some(before) = before_tabs
+        {
+            let resolved = match self.session.pages.list().await {
+                Ok(_) => self
+                    .resolve_committed_creation(&page, before)
+                    .await
+                    .ok()
+                    .flatten(),
+                Err(_) => None,
+            };
+            if let Some(committed) = resolved {
+                page = committed;
+                self.session.pages.drop_cached_session(&page).await;
+                load = self
+                    .session
+                    .nav(page.page_id.clone())
+                    .with_access(access.clone())
+                    .goto(url)
+                    .await;
+            }
+        }
         // The page as the load left it: the registry still holds the about:blank it was
-        // created on.
-        let page = access.fresh().await.unwrap_or(page);
+        // created on. A load that ran resolves through exit adoption; a load that was
+        // refused (entry swap, unloadable URL) keeps the strict readback, so a
+        // pre-load replacement is never adopted here.
+        let page = match &load {
+            Ok(_) => access.fresh().await.unwrap_or(page),
+            Err(_) => match access.fresh().await {
+                Ok(fresh) => fresh,
+                Err(_) => {
+                    // D5: a pair-swapped committed tab (preliminary tab gone,
+                    // unique new blank in scope — see
+                    // `resolve_committed_creation`) resolves to the live
+                    // incarnation under this page id; the load error still
+                    // stands in `OpenedPage.load`. Anything else keeps the
+                    // creation snapshot, exactly as a genuine mid-load death
+                    // must. Same-tabId replacements never resolve here.
+                    let resolved = match before_tabs {
+                        Some(before) => self
+                            .resolve_committed_creation(&page, before)
+                            .await
+                            .ok()
+                            .flatten(),
+                        None => None,
+                    };
+                    resolved.unwrap_or(page)
+                }
+            },
+        };
         Ok(OpenedPage {
             page,
             load: Some(load),
