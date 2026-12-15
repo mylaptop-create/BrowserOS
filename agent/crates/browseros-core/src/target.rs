@@ -1777,6 +1777,12 @@ impl BrowserView {
                 let reply_target = created["tab"]["targetId"].as_str();
                 if Some(creation.original.target_id.as_str()) != reply_target {
                     self.session.pages.close_created(&creation).await;
+                } else {
+                    // Same incarnation the caller will close by target: drop
+                    // the registry entry here (no CDP) so no page id outlives
+                    // the close — a young entry would survive the discard
+                    // listing's prune grace.
+                    self.session.pages.forget_created(&creation).await;
                 }
                 return Err(err);
             }

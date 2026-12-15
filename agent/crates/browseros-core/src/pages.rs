@@ -1161,6 +1161,13 @@ impl PageManager {
                 .send("Browser.closeTab", json!({ "tabId": original.tab_id.0 }))
                 .await;
         }
+        self.forget_created(creation).await;
+    }
+
+    /// Drops what the registry kept for a created tab without sending any
+    /// CDP: the caller owns the (single) close send for this failure path.
+    pub(crate) async fn forget_created(&self, creation: &PageCreation) {
+        let original = &creation.original;
         let mut detached = None;
         {
             let mut state = self.state.lock().await;
