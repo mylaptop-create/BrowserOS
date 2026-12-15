@@ -25,8 +25,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
+    collections::BTreeMap,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::time::{Instant, sleep, sleep_until};
@@ -35,6 +36,8 @@ const RUN_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const RUN_STACK_SIZE_BYTES: usize = 512 * 1024;
 const MAX_LOG_ENTRIES: usize = 1_000;
 const MAX_LOG_BYTES: usize = 1_000_000;
+/// Above this a return value is no longer parsed into the inline result: it is saved whole as
+/// a preview plus output.id, the same as an over-inline result, instead of being dropped.
 const MAX_RETURN_VALUE_BYTES: usize = 2_000_000;
 /// What a run hands back to the model inline: its return value plus its logs, in UTF-8 bytes.
 /// About 10k estimated tokens. The script itself reads pages
@@ -510,6 +513,9 @@ struct RunOutput {
     path: Option<String>,
     #[serde(rename = "contentLength", skip_serializing_if = "Option::is_none")]
     content_length: Option<usize>,
+    /// True when this result is a preview; the complete value and logs are behind output.id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<crate::output_store::OutputReference>,
 }
@@ -582,27 +588,174 @@ struct RunControl {
     cancel: tokio_util::sync::CancellationToken,
     deadline: Instant,
     timeout_message: Arc<str>,
+    /// Names this run in a timeout's message and the server log, so the two can be matched.
+    run_id: Arc<str>,
+    /// Browser calls the script is waiting on, so a timeout can say where the budget went.
+    in_flight: Arc<Mutex<InFlight>>,
+    /// The calls still running when the deadline passed, taken once at the first moment it did.
+    at_limit: Arc<OnceLock<Vec<StillRunning>>>,
+}
+
+/// The run's browser calls in flight, by call order.
+#[derive(Default)]
+struct InFlight {
+    next: u64,
+    calls: BTreeMap<u64, (String, Option<u32>, Instant)>,
+}
+
+/// A browser call that was still running when the run's deadline passed. A plain data bag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StillRunning {
+    method: String,
+    page: Option<u32>,
+    ran: Duration,
+}
+
+/// Removes its call from the run's in-flight set when the call ends, however it ends.
+struct Tracked {
+    in_flight: Arc<Mutex<InFlight>>,
+    id: u64,
+}
+
+impl Tracked {
+    /// Names the call by what it does once that is known (`cdp:Page.navigate` for raw CDP).
+    fn describe(&self, method: &str, page: Option<u32>) {
+        if let Ok(mut in_flight) = self.in_flight.lock()
+            && let Some(call) = in_flight.calls.get_mut(&self.id)
+        {
+            call.0 = method.to_string();
+            call.1 = page;
+        }
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = self.in_flight.lock() {
+            in_flight.calls.remove(&self.id);
+        }
+    }
 }
 
 impl RunControl {
+    fn new(
+        cancel: tokio_util::sync::CancellationToken,
+        deadline: Instant,
+        timeout_message: Arc<str>,
+    ) -> Self {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        Self {
+            cancel,
+            deadline,
+            timeout_message,
+            run_id: Arc::from(&id[..8]),
+            in_flight: Arc::default(),
+            at_limit: Arc::default(),
+        }
+    }
+
     async fn race<F, T>(&self, future: F) -> Result<T, String>
     where
         F: Future<Output = Result<T, browseros_core::CoreError>>,
     {
         tokio::select! {
             () = self.cancel.cancelled() => Err("cancelled".to_string()),
-            () = sleep_until(self.deadline) => Err(self.timeout_message.to_string()),
-            result = future => result.map_err(|err| err.to_string()),
+            () = sleep_until(self.deadline) => {
+                self.note_limit();
+                Err(self.timeout_message.to_string())
+            }
+            result = future => {
+                // A call that ends past the deadline, before the timer fired, is noted while
+                // its guard still holds it, or the timeout would say no call was running.
+                if self.past_deadline() {
+                    self.note_limit();
+                }
+                result.map_err(|err| err.to_string())
+            }
         }
+    }
+
+    /// Marks `method` (on `page`) as running until the returned guard drops.
+    fn track(&self, method: &str, page: Option<u32>) -> Tracked {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = in_flight.next;
+        in_flight.next += 1;
+        in_flight
+            .calls
+            .insert(id, (method.to_string(), page, Instant::now()));
+        Tracked {
+            in_flight: Arc::clone(&self.in_flight),
+            id,
+        }
+    }
+
+    /// Takes the calls still running as the deadline passes. Only the first take counts, so
+    /// calls the deadline cuts short do not vanish from it as they unwind.
+    fn note_limit(&self) -> &[StillRunning] {
+        self.at_limit.get_or_init(|| {
+            let now = Instant::now();
+            let in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            in_flight
+                .calls
+                .values()
+                .map(|(method, page, started)| StillRunning {
+                    method: method.clone(),
+                    page: *page,
+                    ran: now.saturating_duration_since(*started),
+                })
+                .collect()
+        })
+    }
+
+    /// The run's timeout, with where its budget went and what to do next.
+    fn timed_out(&self, logs: Vec<String>) -> RunOutcome {
+        let still_running = self.note_limit();
+        tracing::warn!(
+            run_id = %self.run_id,
+            still_running = ?still_running,
+            "run exceeded its time budget"
+        );
+        let mut outcome = RunOutcome::failure(self.timeout_message.to_string(), logs);
+        outcome.timeout_detail = Some(timeout_detail(&self.run_id, still_running));
+        outcome
     }
 
     fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
 
-    fn timed_out(&self) -> bool {
+    fn past_deadline(&self) -> bool {
         Instant::now() >= self.deadline
     }
+}
+
+/// `run a1b2c3d4: still running at the limit: goto on page 7 (11.9 s).` and a next step.
+fn timeout_detail(run_id: &str, still_running: &[StillRunning]) -> String {
+    let running = if still_running.is_empty() {
+        "no browser call was running, so the script's own code or its timers used the budget"
+            .to_string()
+    } else {
+        still_running
+            .iter()
+            .map(|call| {
+                let on = call
+                    .page
+                    .map(|page| format!(" on page {page}"))
+                    .unwrap_or_default();
+                format!("{}{on} ({:.1} s)", call.method, call.ran.as_secs_f64())
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "run {run_id}: still running at the limit: {running}.\nnext: give slow pages a run of their own, open fewer pages per call, or pass a smaller timeout to waits. The run's earlier steps may have changed pages, so check before repeating it."
+    )
 }
 
 #[derive(Clone)]
@@ -612,6 +765,9 @@ struct BrowserBridge {
     /// Hooks retain the same view for delayed ownership/grouping work.
     ctx: ToolCtx,
     control: RunControl,
+    /// Lets a tool-backed primitive leave a note in the run's logs when its string
+    /// return cannot carry it, such as a grep capped at its limit.
+    logs: SharedLogs,
 }
 
 enum BrowserCallValue {
@@ -630,8 +786,16 @@ struct RunOutcome {
     ok: bool,
     value: Option<Value>,
     return_text: Option<String>,
+    /// The JSON-encoded return value when it is too large to parse inline.
+    oversized_value: Option<String>,
+    /// Byte length of the oversized value's full display text; `return_text` keeps only a
+    /// bounded preview of it, so the result never formats the whole value.
+    oversized_display_len: Option<usize>,
     logs: Vec<String>,
     error: Option<String>,
+    /// For a timeout: where the budget went and what to do next. Text only, so the structured
+    /// `error` stays the stable `run exceeded <ms>ms`.
+    timeout_detail: Option<String>,
 }
 
 #[derive(Default)]
@@ -645,17 +809,35 @@ type SharedLogs = Arc<Mutex<CapturedLogs>>;
 
 enum JsonValueError<'js> {
     Js(CaughtError<'js>),
-    Limit(String),
+}
+
+/// A script's return value, JSON-safe and ready for the result.
+enum ReturnValue {
+    Absent,
+    Inline(Value, String),
+    /// The encoded value kept whole for the saved output, a bounded preview of its display
+    /// text, and that display text's full byte length.
+    Oversized(String, String, usize),
 }
 
 impl RunOutcome {
-    fn success(value: Option<Value>, return_text: Option<String>, logs: Vec<String>) -> Self {
+    fn success(returned: ReturnValue, logs: Vec<String>) -> Self {
+        let (value, return_text, oversized_value, oversized_display_len) = match returned {
+            ReturnValue::Absent => (None, None, None, None),
+            ReturnValue::Inline(value, text) => (Some(value), Some(text), None, None),
+            ReturnValue::Oversized(encoded, preview, display_len) => {
+                (None, Some(preview), Some(encoded), Some(display_len))
+            }
+        };
         Self {
             ok: true,
             value,
             return_text,
+            oversized_value,
+            oversized_display_len,
             logs,
             error: None,
+            timeout_detail: None,
         }
     }
 
@@ -664,8 +846,11 @@ impl RunOutcome {
             ok: false,
             value: None,
             return_text: None,
+            oversized_value: None,
+            oversized_display_len: None,
             logs,
             error: Some(error.into()),
+            timeout_detail: None,
         }
     }
 
@@ -673,34 +858,50 @@ impl RunOutcome {
     /// cut to a preview and saved whole to a file, so one large return cannot flood the model.
     async fn into_capped_tool_result(self, inline_limit: usize, ctx: &ToolCtx) -> ToolResult {
         let text = format_outcome(&self);
-        if text.len() <= inline_limit {
+        if text.len() <= inline_limit && self.oversized_value.is_none() {
             return self.into_tool_result();
         }
+        // An oversized return is formatted from a bounded preview, so its full length is
+        // the preview's text plus the display bytes the preview left out.
+        let full_length = match (&self.return_text, self.oversized_display_len) {
+            (Some(preview), Some(display_len)) => text.len() - preview.len() + display_len,
+            _ => text.len(),
+        };
         // The saved primary result is typed JSON, independent of the display preview.
         // Trusted callers can recover value/logs without parsing formatted prose.
-        let complete = json!({ "isError": !self.ok, "structuredContent": self.structured_value(), "text": [text] });
+        let complete = match &self.oversized_value {
+            // Spliced in already encoded: parsing a value this large is what the ceiling
+            // avoids, and the preview stands in for the text so it is not stored twice.
+            Some(encoded) => format!(
+                r#"{{"isError":false,"structuredContent":{{"ok":true,"value":{encoded},"logs":{}}},"text":[{}]}}"#,
+                json!(self.logs),
+                json!(safe_prefix(&text, inline_limit))
+            ),
+            None => json!({ "isError": !self.ok, "structuredContent": self.structured_value(), "text": [text] })
+                .to_string(),
+        };
         let saved =
-            write_temp_tool_output_file(&ctx.output_files, "result", "json", &complete.to_string())
-                .await;
+            write_temp_tool_output_file(&ctx.output_files, "result", "json", &complete).await;
         let advice = format!(
             "Return only what you need, or raise maxChars (up to {MAX_INLINE_OVERRIDE_BYTES}) to receive more inline."
         );
         let note = match &saved {
             Ok(path) => format!(
                 "Result truncated at {inline_limit} bytes. Full result ({} bytes) saved to: {}. {advice}",
-                text.len(),
+                full_length,
                 path.display()
             ),
             Err(error) => format!(
                 "Result truncated at {inline_limit} bytes. Full result ({} bytes) could not be saved to a BrowserOS output file: {error}. {advice}",
-                text.len()
+                full_length
             ),
         };
         let mut structured = json!({
             "ok": self.ok,
             "logs": [],
             "writtenToFile": saved.is_ok(),
-            "contentLength": text.len(),
+            "contentLength": full_length,
+            "truncated": true,
         });
         if let Ok(path) = &saved {
             structured["path"] = json!(path.to_string_lossy());
@@ -753,11 +954,7 @@ async fn execute_run(args: RunArgs, ctx: &ToolCtx) -> Result<RunOutcome, RunErro
     let timeout_ms = duration.as_millis();
     let deadline = Instant::now() + duration;
     let timeout_message: Arc<str> = Arc::from(format!("run exceeded {timeout_ms}ms"));
-    let control = RunControl {
-        cancel: ctx.cancel.clone(),
-        deadline,
-        timeout_message: timeout_message.clone(),
-    };
+    let control = RunControl::new(ctx.cancel.clone(), deadline, timeout_message);
     let mut script_ctx = ctx.clone();
     script_ctx.within_script = true;
     let run = execute_quickjs(
@@ -769,7 +966,12 @@ async fn execute_run(args: RunArgs, ctx: &ToolCtx) -> Result<RunOutcome, RunErro
     );
     tokio::select! {
         () = ctx.cancel.cancelled() => Err(RunError::Cancelled),
-        () = sleep_until(deadline) => Ok(RunOutcome::failure(timeout_message.to_string(), logs_snapshot(&logs))),
+        // The limit is noted inside the branch: select drops the script's future, and with it
+        // the calls it is waiting on, before the branch's handler runs.
+        () = async {
+            sleep_until(deadline).await;
+            control.note_limit();
+        } => Ok(control.timed_out(logs_snapshot(&logs))),
         result = run => result,
     }
 }
@@ -851,11 +1053,8 @@ async fn execute_quickjs(
                     if control.is_cancelled() {
                         return Err(RunError::Cancelled);
                     }
-                    if control.timed_out() {
-                        return Ok(RunOutcome::failure(
-                            control.timeout_message.to_string(),
-                            logs_snapshot(&logs),
-                        ));
+                    if control.past_deadline() {
+                        return Ok(control.timed_out(logs_snapshot(&logs)));
                     }
                     return Ok(RunOutcome::failure(
                         js_error_message(&ctx, err),
@@ -866,24 +1065,14 @@ async fn execute_quickjs(
 
             match promise.into_future::<JsValue<'_>>().await.catch(&ctx) {
                 Ok(value) => match json_safe_value(&ctx, value) {
-                    Ok((value, return_text)) => {
+                    Ok(returned) => {
                         if control.is_cancelled() {
                             return Err(RunError::Cancelled);
                         }
-                        if control.timed_out() {
-                            return Ok(RunOutcome::failure(
-                                control.timeout_message.to_string(),
-                                logs_snapshot(&logs),
-                            ));
+                        if control.past_deadline() {
+                            return Ok(control.timed_out(logs_snapshot(&logs)));
                         }
-                        Ok(RunOutcome::success(
-                            value,
-                            return_text,
-                            logs_snapshot(&logs),
-                        ))
-                    }
-                    Err(JsonValueError::Limit(message)) => {
-                        Ok(RunOutcome::failure(message, logs_snapshot(&logs)))
+                        Ok(RunOutcome::success(returned, logs_snapshot(&logs)))
                     }
                     Err(JsonValueError::Js(err)) => {
                         Err(RunError::Engine(js_error_message(&ctx, err)))
@@ -892,11 +1081,8 @@ async fn execute_quickjs(
                 Err(err) => {
                     if control.is_cancelled() {
                         Err(RunError::Cancelled)
-                    } else if control.timed_out() {
-                        Ok(RunOutcome::failure(
-                            control.timeout_message.to_string(),
-                            logs_snapshot(&logs),
-                        ))
+                    } else if control.past_deadline() {
+                        Ok(control.timed_out(logs_snapshot(&logs)))
                     } else {
                         Ok(RunOutcome::failure(
                             js_error_message(&ctx, err),
@@ -940,6 +1126,7 @@ fn install_globals<'js>(
     let bridge = BrowserBridge {
         ctx: tool_ctx,
         control,
+        logs: logs.clone(),
     };
     let call_bridge = {
         let bridge = bridge.clone();
@@ -1062,6 +1249,7 @@ impl BrowserBridge {
     ) -> Result<BrowserCallValue, String> {
         let args = parse_bridge_args(args_json)?;
         let page = target_page(method, &args);
+        let tracked = self.control.track(method, page);
         // Mark before host authorization/native gating: even a rejected call may
         // have a password or card literal in its parent script or serialized CDP input.
         let sensitive_input = crate::tools::sensitive::is_sensitive_primitive(method, &args);
@@ -1088,6 +1276,7 @@ impl BrowserBridge {
             _ => None,
         };
         let (work_page, work_method) = self.page_work(method, &args, page).await;
+        tracked.describe(&work_method, work_page.or(page));
         let working_page = match (work_page, &self.ctx.inner_call_hook) {
             (Some(page), Some(hook)) => {
                 hook.begin_page_work(&work_method, page).await?;
@@ -1628,6 +1817,11 @@ impl BrowserBridge {
         // script wants the markdown from read and the matching lines from grep,
         // not { format, path, contentLength }.
         if matches!(tool_name, "read" | "grep") {
+            // The string is the matching lines only, since scripts split it by line, so a
+            // capped search says so in the run's logs instead of looking complete.
+            if let Some(note) = capped_grep_note(tool_name, result.structured_content.as_ref()) {
+                let _ = push_log(&self.logs, note);
+            }
             return Ok(BrowserCallValue::Json(Value::String(tool_result_text(
                 &result,
             ))));
@@ -1644,6 +1838,19 @@ impl BrowserBridge {
             }
         })
     }
+}
+
+fn capped_grep_note(tool_name: &str, structured: Option<&Value>) -> Option<String> {
+    let structured = structured.filter(|_| tool_name == "grep")?;
+    if structured.get("truncated").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let count = structured.get("count").and_then(Value::as_u64)?;
+    let total = structured.get("totalMatches").and_then(Value::as_u64)?;
+    Some(format!(
+        "grep: {}",
+        super::grep::capped_note(count as usize, total as usize)
+    ))
 }
 
 /// Resolves a tool-backed primitive name to its definition. Only the tools that
@@ -1920,7 +2127,7 @@ fn json_to_js<'js>(ctx: &Ctx<'js>, value: Value) -> rquickjs::Result<JsValue<'js
 fn json_safe_value<'js>(
     ctx: &Ctx<'js>,
     value: JsValue<'js>,
-) -> Result<(Option<Value>, Option<String>), JsonValueError<'js>> {
+) -> Result<ReturnValue, JsonValueError<'js>> {
     let encode: Function<'_> = ctx
         .globals()
         .get("__browserosJsonSafeString")
@@ -1931,13 +2138,8 @@ fn json_safe_value<'js>(
         .catch(ctx)
         .map_err(JsonValueError::Js)?;
     let Some(encoded) = encoded else {
-        return Ok((None, None));
+        return Ok(ReturnValue::Absent);
     };
-    if encoded.len() > MAX_RETURN_VALUE_BYTES {
-        return Err(JsonValueError::Limit(format!(
-            "run return value exceeded {MAX_RETURN_VALUE_BYTES} byte limit"
-        )));
-    }
     let display: Function<'_> = ctx
         .globals()
         .get("__browserosSafeStringify")
@@ -1947,6 +2149,10 @@ fn json_safe_value<'js>(
         .call((value,))
         .catch(ctx)
         .map_err(JsonValueError::Js)?;
+    if encoded.len() > MAX_RETURN_VALUE_BYTES {
+        let preview = safe_prefix(&return_text, MAX_INLINE_OVERRIDE_BYTES);
+        return Ok(ReturnValue::Oversized(encoded, preview, return_text.len()));
+    }
     let value = serde_json::from_str(&encoded).map_err(|err| {
         JsonValueError::Js(CaughtError::Error(rquickjs::Error::new_from_js_message(
             "string",
@@ -1954,7 +2160,7 @@ fn json_safe_value<'js>(
             err.to_string(),
         )))
     })?;
-    Ok((Some(value), Some(return_text)))
+    Ok(ReturnValue::Inline(value, return_text))
 }
 
 fn js_error_message<'js>(ctx: &Ctx<'js>, error: CaughtError<'js>) -> String {
@@ -1994,9 +2200,16 @@ fn format_outcome(outcome: &RunOutcome) -> String {
     let mut sections = Vec::new();
     if let Some(error) = &outcome.error {
         sections.push(format!("error: {error}"));
+        if let Some(detail) = &outcome.timeout_detail {
+            sections.push(detail.clone());
+        }
     } else {
         sections.push("ok".to_string());
-        if let Some(value) = &outcome.return_text {
+        if let Some(value) = outcome
+            .return_text
+            .as_ref()
+            .or(outcome.oversized_value.as_ref())
+        {
             sections.push(format!("return: {value}"));
         }
     }
@@ -2328,12 +2541,58 @@ mod tests {
     fn test_bridge(ctx: ToolCtx) -> BrowserBridge {
         BrowserBridge {
             ctx,
-            control: RunControl {
-                cancel: CancellationToken::new(),
-                deadline: Instant::now() + Duration::from_secs(30),
-                timeout_message: Arc::from("run: timed out"),
-            },
+            control: RunControl::new(
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(30),
+                Arc::from("run: timed out"),
+            ),
+            logs: Arc::new(Mutex::new(CapturedLogs::default())),
         }
+    }
+
+    #[tokio::test]
+    async fn a_call_finishing_past_the_deadline_is_noted_as_still_running() {
+        // The deadline has passed but the timer has not fired when the call's answer lands:
+        // the call is noted while its guard still holds it, not after it drops out.
+        for _ in 0..16 {
+            let control = RunControl::new(
+                CancellationToken::new(),
+                Instant::now(),
+                Arc::from("run exceeded 1ms"),
+            );
+            let tracked = control.track("goto", Some(7));
+            let _ = control
+                .race(async { Ok::<_, browseros_core::CoreError>(()) })
+                .await;
+            drop(tracked);
+            let noted: Vec<(&str, Option<u32>)> = control
+                .note_limit()
+                .iter()
+                .map(|call| (call.method.as_str(), call.page))
+                .collect();
+            assert_eq!(noted, [("goto", Some(7))]);
+        }
+    }
+
+    #[test]
+    fn a_capped_grep_leaves_a_note_and_a_complete_one_does_not() {
+        let capped = json!({ "count": 200, "totalMatches": 12000, "truncated": true });
+        let note = capped_grep_note("grep", Some(&capped));
+        assert_eq!(
+            note.as_deref(),
+            Some("grep: Showing 200 of 12000 matching lines. Narrow the pattern to see the rest.")
+        );
+        let below_cap = json!({ "count": 50, "totalMatches": 80, "truncated": true });
+        assert_eq!(
+            capped_grep_note("grep", Some(&below_cap)).as_deref(),
+            Some(
+                "grep: Showing 50 of 80 matching lines. Raise limit (max 200) or narrow the pattern to see the rest."
+            )
+        );
+        let complete = json!({ "count": 3, "totalMatches": 3, "truncated": false });
+        assert_eq!(capped_grep_note("grep", Some(&complete)), None);
+        assert_eq!(capped_grep_note("read", Some(&capped)), None);
+        assert_eq!(capped_grep_note("grep", None), None);
     }
 
     #[tokio::test]
@@ -3093,6 +3352,74 @@ while (true) {}
     }
 
     #[tokio::test]
+    async fn a_timeout_names_the_browser_call_still_running_and_the_run() -> anyhow::Result<()> {
+        let result = run_tool(
+            "await browser.cdp('Browser.hang'); return 'late';",
+            Some(50.0),
+        )
+        .await?;
+        assert!(result.is_error);
+        assert_eq!(
+            result.structured_content,
+            Some(json!({ "ok": false, "logs": [], "error": "run exceeded 50ms" })),
+            "the structured error stays the stable message"
+        );
+        let text = result_text(&result)?;
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("error: run exceeded 50ms"));
+        let detail = lines.next().unwrap_or_default();
+        assert!(detail.starts_with("run "), "names the run: {text}");
+        assert!(
+            detail.contains(": still running at the limit: cdp:Browser.hang ("),
+            "names the call the budget went to: {text}"
+        );
+        assert!(
+            lines
+                .next()
+                .unwrap_or_default()
+                .starts_with("next: give slow pages a run of their own"),
+            "says what to do next: {text}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timeout_with_no_browser_call_running_blames_the_script() -> anyhow::Result<()> {
+        let result = run_tool("while (true) {}", Some(10.0)).await?;
+        let text = result_text(&result)?;
+        assert!(
+            text.contains("no browser call was running, so the script's own code or its timers used the budget"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_timeout_detail_lists_each_call_with_its_page_and_time() {
+        let detail = timeout_detail(
+            "a1b2c3d4",
+            &[
+                StillRunning {
+                    method: "goto".to_string(),
+                    page: Some(7),
+                    ran: Duration::from_millis(11_900),
+                },
+                StillRunning {
+                    method: "pages.newPage".to_string(),
+                    page: None,
+                    ran: Duration::from_millis(400),
+                },
+            ],
+        );
+        assert_eq!(
+            detail.lines().next(),
+            Some(
+                "run a1b2c3d4: still running at the limit: goto on page 7 (11.9 s), pages.newPage (0.4 s)."
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn run_timeout_cannot_be_caught_as_success() -> anyhow::Result<()> {
         let result = run_tool(
             r#"
@@ -3265,21 +3592,85 @@ try {
     }
 
     #[tokio::test]
-    async fn run_rejects_excessive_return_output_as_structured_error() -> anyhow::Result<()> {
-        let result = run_tool(
-            &format!("return 'x'.repeat({});", MAX_RETURN_VALUE_BYTES + 1),
-            None,
+    async fn an_oversized_return_previews_like_any_other_return() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut ctx = test_ctx();
+        ctx.output_files =
+            crate::output_store::OutputStore::new(directory.path().join("outputs"), "oversized");
+        let length = MAX_RETURN_VALUE_BYTES + 1;
+        let result = execute_tool(
+            &definition(),
+            json!({ "code": format!("return [{{ a: 'x'.repeat({length}) }}];") }),
+            &ctx,
         )
-        .await?;
-        assert!(result.is_error);
-        assert_eq!(
-            result.structured_content,
-            Some(json!({
-                "ok": false,
-                "logs": [],
-                "error": format!("run return value exceeded {MAX_RETURN_VALUE_BYTES} byte limit")
-            }))
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        assert!(!result.is_error);
+        assert!(tool_result_text(&result).contains("return: [\n  {\n    \"a\": \"xxx"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_keeps_an_oversized_return_as_a_saved_preview() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut ctx = test_ctx();
+        ctx.output_files =
+            crate::output_store::OutputStore::new(directory.path().join("outputs"), "oversized");
+        let length = MAX_RETURN_VALUE_BYTES + 1;
+        let result = execute_tool(
+            &definition(),
+            json!({ "code": format!("console.log('kept'); return 'x'.repeat({length});") }),
+            &ctx,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        assert!(!result.is_error);
+        assert!(tool_result_text(&result).contains("Result truncated at 30000 bytes"));
+        assert!(tool_result_text(&result).contains("return: \"xxx"));
+        let structured = result
+            .structured_content
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing structured content"))?;
+        assert_eq!(structured["ok"], json!(true));
+        assert_eq!(structured["truncated"], json!(true));
+        assert_eq!(structured["writtenToFile"], json!(true));
+        // Reported from the full display length, not the bounded preview.
+        assert!(
+            structured["contentLength"]
+                .as_u64()
+                .is_some_and(|len| len > length as u64)
         );
+        let id = structured
+            .pointer("/output/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("an oversized return must stay retrievable"))?;
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        loop {
+            let chunk = ctx
+                .output_files
+                .read(id, "result.json", offset, 64 * 1024)
+                .await?;
+            bytes.extend(chunk.bytes);
+            match chunk.next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let saved: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            saved
+                .pointer("/structuredContent/value")
+                .and_then(Value::as_str)
+                .map(str::len),
+            Some(length)
+        );
+        assert_eq!(
+            saved.pointer("/structuredContent/logs"),
+            Some(&json!(["kept"]))
+        );
+        // The value is stored once; the text part is only the preview.
+        assert!(bytes.len() < 2 * length, "{}", bytes.len());
         Ok(())
     }
 
