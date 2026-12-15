@@ -4275,8 +4275,12 @@ async fn parallel_bound_opens_activate_tabs_before_session_setup() -> TestResult
 /// D5 regression (D4 attach-time swap): the reply pair is current through
 /// setup, then the tab pair is replaced while the load's attach is held and
 /// a watcher listing runs concurrently. The handed-back id must resolve to
-/// the committed incarnation (single registry entry, no +1 duplicate) even
-/// though the load itself was refused; nothing is closed.
+/// the committed incarnation (single registry entry, no +1 duplicate);
+/// nothing is closed. The load's first attempt dies with the preliminary
+/// incarnation, and `load_opened`'s retry re-seeds its access from the
+/// committed registry entry and loads there — the behavior measured live
+/// on ChatGPT-class pair swaps after the upstream goto unification dropped
+/// the pin tree's during-load admission re-resolution.
 #[tokio::test]
 async fn bound_create_swap_during_load_with_concurrent_watcher_list() -> TestResult {
     let native = Native::new();
@@ -4316,13 +4320,16 @@ async fn bound_create_swap_during_load_with_concurrent_watcher_list() -> TestRes
         Err(err) => return Err(err.into()),
     };
     assert!(
-        matches!(opened.load, Some(Err(_))),
-        "admission on the dead preliminary target refused the load: {:?}",
+        matches!(opened.load, Some(Ok(_))),
+        "load retries on the committed incarnation: {:?}",
         opened.load
     );
-    assert!(
-        native.calls("Page.navigate").is_empty(),
-        "navigation was never sent to the dead target"
+    let navigations = native.calls("Page.navigate");
+    assert_eq!(navigations.len(), 1, "exactly one navigation, on the retry");
+    assert_eq!(
+        navigations[0].session.as_ref().map(|s| s.as_str()),
+        Some("session-tab-B"),
+        "navigation ran on the committed tab's session, never the dead preliminary one"
     );
     assert_eq!(opened.page.tab_id, TabId(8));
     assert_eq!(opened.page.target_id.as_str(), "tab-B");
