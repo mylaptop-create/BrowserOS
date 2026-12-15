@@ -1713,17 +1713,10 @@ impl BrowserView {
                 match retried {
                     Some(creation) => creation,
                     None => {
-                        // Release the creation lock before the close send
-                        // (W2-14 merge note): holding it across the send is
-                        // deadlock-free (closeTab never takes creation_lock)
-                        // but needlessly stalls other creations behind a CDP
-                        // round-trip.
+                        // The caller closes the created tab by the reply's
+                        // target (discard_failed_open) on any error returned
+                        // here, so no close is sent from this branch.
                         drop(creation_guard);
-                        if let Some(target_id) = created["tab"]["targetId"].as_str() {
-                            let _: Result<Value, CoreError> = self
-                                .cdp("Browser.closeTab", json!({"targetId": target_id}), None)
-                                .await;
-                        }
                         return Err(err);
                     }
                 }
@@ -1776,9 +1769,15 @@ impl BrowserView {
         let (settled, access) = match setup {
             Ok(ready) => ready,
             Err(err) => {
-                // Release the creation lock before the close send, as above.
                 drop(creation_guard);
-                self.session.pages.close_created(&creation).await;
+                // The caller closes by the create reply's target on failure.
+                // Only close here when committed-incarnation resolution
+                // adopted a different incarnation than the reply described;
+                // that tab is unreachable by the caller's close.
+                let reply_target = created["tab"]["targetId"].as_str();
+                if Some(creation.original.target_id.as_str()) != reply_target {
+                    self.session.pages.close_created(&creation).await;
+                }
                 return Err(err);
             }
         };

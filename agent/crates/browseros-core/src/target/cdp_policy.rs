@@ -1001,7 +1001,7 @@ impl BrowserView {
                 }
                 let listing = self.list_pages().await?;
                 let scope = self.scope()?.ok_or_else(|| unsupported(method))?;
-                if !listing.pages.iter().any(|page| {
+                let admitted = listing.pages.iter().any(|page| {
                     result["tab"]["targetId"] == page.target_id.as_str()
                         && result["tab"]["tabId"] == page.tab_id.0
                         && result["tab"]["browserProfileId"]
@@ -1010,7 +1010,14 @@ impl BrowserView {
                             == scope.context_id.as_ref().map(BrowserContextId::as_str)
                         && result["tab"]["windowId"].as_i64()
                             == page.window_id.map(|window| window.0)
-                }) {
+                });
+                // A just-created tab may be absent from this listing when the browser
+                // committed a replacement incarnation after replying with a preliminary
+                // pair. Pass Browser.createTab replies through in that case only: the
+                // bound-open adopt + committed-incarnation resolution re-validate scope
+                // and either adopt the committed tab or refuse typed (closing nothing
+                // it cannot identify). Every other method keeps the strict projection.
+                if !admitted && method != "Browser.createTab" {
                     return Err(unsupported(method));
                 }
             }
