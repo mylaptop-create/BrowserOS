@@ -1879,10 +1879,20 @@ impl BrowserView {
             if let Some(committed) = resolved {
                 page = committed;
                 self.session.pages.drop_cached_session(&page).await;
+                // Re-seed the capability from the committed registry entry:
+                // the original access is pinned to the preliminary
+                // incarnation's target, whose session is the dead one that
+                // just failed, so reusing it retries the same dead session.
+                let retry_access = self
+                    .page_access(page.page_id.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| access.clone());
                 load = self
                     .session
                     .nav(page.page_id.clone())
-                    .with_access(access.clone())
+                    .with_access(retry_access)
                     .goto(url)
                     .await;
             }
