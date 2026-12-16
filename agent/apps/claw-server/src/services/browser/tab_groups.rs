@@ -1,5 +1,10 @@
 pub use crate::services::sessions::TabGroupColor;
 
+// AUTO-ONLY palette for slug-derived colors (see `color_for_slug`): this
+// list deliberately omits red and its order is a hashing artefact, not a
+// protocol order. Never use it as a canonical color-name -> index table.
+// The canonical order is the one in `protocol.json`'s `TabGroupInfo.color`
+// description: grey, blue, red, yellow, green, pink, purple, cyan, orange.
 const TAB_GROUP_COLORS: [TabGroupColor; 8] = [
     TabGroupColor::Grey,
     TabGroupColor::Blue,

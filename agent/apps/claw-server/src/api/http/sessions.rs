@@ -37,7 +37,10 @@ use claw_api::models::{
     SessionPursueStep, SessionStatus, SessionStopReason, SessionSummary, SessionTokenUsage,
     SessionUltrafastRun, SkillDraftStatus,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Default)]
 struct SessionQuery {
@@ -64,7 +67,7 @@ pub(super) async fn list(
             && query.search.is_none()
             && query.since.is_none();
         let slug = query.slug.clone();
-        let mut items = state
+        let projections = state
             .cockpit
             .list(&LiveSessionFilters {
                 profile_id: query.profile_id,
@@ -74,7 +77,15 @@ pub(super) async fn list(
                 since: query.since,
             })
             .await
-            .map_err(|source| internal(&request_id, source))?
+            .map_err(|source| internal(&request_id, source))?;
+        // Degraded snapshots keep ownership-backed sessions with unreconciled
+        // (empty) tabs; they are not pageless and must survive the retain below.
+        let browser_unavailable_ids = projections
+            .iter()
+            .filter(|projection| projection.live.browser_unavailable)
+            .map(|projection| projection.task.session_id.clone())
+            .collect::<HashSet<_>>();
+        let mut items = projections
             .into_iter()
             .map(contract_live_projection)
             .collect::<Vec<_>>();
@@ -101,6 +112,14 @@ pub(super) async fn list(
                     .map(Box::new);
             }
         }
+        // The cockpit is pageless-filtered: a live card needs a tab (or a pending
+        // help request, or ownership behind an unavailable browser snapshot).
+        items.retain(|item| {
+            browser_unavailable_ids.contains(&item.session_id)
+                || item.live.as_ref().is_some_and(|live| {
+                    !live.browser_tabs.is_empty() || live.help_request.is_some()
+                })
+        });
         if unfiltered {
             let orphans = orphaned_help_sessions(&state, &items, slug.as_deref())
                 .await
@@ -543,6 +562,7 @@ async fn orphaned_help_sessions(
             live: LiveStateProjection {
                 state: LiveActivityState::Idle,
                 browser_tabs: Vec::new(),
+                browser_unavailable: false,
             },
         });
         if let Some(live) = summary.live.as_deref_mut() {

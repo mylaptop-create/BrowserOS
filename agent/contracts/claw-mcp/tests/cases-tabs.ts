@@ -19,6 +19,40 @@ function parseGroupId(text: string): string {
   return match[1]
 }
 
+/**
+ * The line naming one group in a `tab_groups` reply or list read-back:
+ * `[<id>] "<title>" (<color>)…`. Colour must be asserted on the group's own
+ * line — the same colour on some other group in the same list must not
+ * pass for this one.
+ *
+ * Exact-colour assertions are deliberate guards: against a Chromium whose
+ * CDP handler shifts tab-group colours they fail, and that failure is the
+ * point. Do not loosen them to "any colour" (or skip them) until the
+ * handler behind `Browser.createTabGroup`/`updateTabGroup` is fixed.
+ */
+function groupLine(text: string, groupId: string): string {
+  const line = text
+    .split('\n')
+    .find((entry) => entry.includes(`[${groupId}]`))
+  if (!line) {
+    throw new Error(`group ${groupId} missing from: ${text.slice(0, 400)}`)
+  }
+  return line
+}
+
+/** Fails unless `groupId`'s own line in `text` carries `(<color>)`. */
+function expectGroupColor(
+  text: string,
+  groupId: string,
+  color: string,
+  context: string,
+): void {
+  const line = groupLine(text, groupId)
+  if (!line.includes(`(${color})`)) {
+    throw new Error(`${context}: group ${groupId} is not (${color}): ${line}`)
+  }
+}
+
 export const tabsCases: ContractCase[] = [
   {
     name: 'tabs: new page opens with auto-context',
@@ -220,28 +254,37 @@ export const tabsCases: ContractCase[] = [
   {
     name: 'tab_groups: create groups real pages',
     async run(ctx) {
-      const pageA = await ctx.openPage(ctx.fixture('/links.html'))
-      const pageB = await ctx.openPage(ctx.fixture('/form.html'))
-      const created = expectOk(
-        await ctx.mcp.callTool('tab_groups', {
-          action: 'create',
-          pages: [pageA, pageB],
-          title: 'contract-group',
-          color: 'cyan',
-        }),
-        'tab_groups create',
-      )
-      const groupId = parseGroupId(created)
-      const list = expectOk(
-        await ctx.mcp.callTool('tab_groups', { action: 'list' }),
-      )
-      if (!list.includes('contract-group')) {
-        throw new Error(`created group missing from list: ${list}`)
-      }
-      if (!list.includes(groupId)) {
-        throw new Error(
-          `created group id ${groupId} missing from list: ${list}`,
+      // The requested colour is asserted on the create reply and on the
+      // list read-back for each of blue/red/green: `createTabGroup`
+      // auto-assigns a colour, so the requested one only survives if the
+      // tool applies it to the new group. Fresh pages per colour keep the
+      // groups independent of one another.
+      for (const color of ['blue', 'red', 'green'] as const) {
+        const pageA = await ctx.openPage(ctx.fixture('/links.html'))
+        const pageB = await ctx.openPage(ctx.fixture('/form.html'))
+        const created = expectOk(
+          await ctx.mcp.callTool('tab_groups', {
+            action: 'create',
+            pages: [pageA, pageB],
+            title: 'contract-group',
+            color,
+          }),
+          'tab_groups create',
         )
+        const groupId = parseGroupId(created)
+        expectGroupColor(created, groupId, color, 'tab_groups create reply')
+        const list = expectOk(
+          await ctx.mcp.callTool('tab_groups', { action: 'list' }),
+        )
+        if (!list.includes('contract-group')) {
+          throw new Error(`created group missing from list: ${list}`)
+        }
+        if (!list.includes(groupId)) {
+          throw new Error(
+            `created group id ${groupId} missing from list: ${list}`,
+          )
+        }
+        expectGroupColor(list, groupId, color, 'tab_groups create list')
       }
     },
   },
@@ -254,20 +297,29 @@ export const tabsCases: ContractCase[] = [
           action: 'create',
           pages: [page],
           title: 'before-update',
-          color: 'yellow',
+          color: 'red',
         }),
       )
       const groupId = parseGroupId(created)
-      expectOk(
+      // The colour requested at create time is the colour read back.
+      expectGroupColor(created, groupId, 'red', 'tab_groups create reply')
+      expectGroupColor(
+        expectOk(await ctx.mcp.callTool('tab_groups', { action: 'list' })),
+        groupId,
+        'red',
+        'tab_groups create list',
+      )
+      const updated = expectOk(
         await ctx.mcp.callTool('tab_groups', {
           action: 'update',
           groupId,
           title: 'after-update',
-          color: 'green',
+          color: 'blue',
           collapsed: true,
         }),
         'tab_groups update',
       )
+      expectGroupColor(updated, groupId, 'blue', 'tab_groups update reply')
       let list = ''
       await waitUntil(async () => {
         list = expectOk(
@@ -275,6 +327,26 @@ export const tabsCases: ContractCase[] = [
         )
         return list.includes('after-update') && !list.includes('before-update')
       }, 'group update to be visible')
+      expectGroupColor(list, groupId, 'blue', 'tab_groups update list')
+      // Each further recolour round-trips exactly — blue above, then
+      // green and red here; none may drift to a neighbouring colour.
+      for (const color of ['green', 'red'] as const) {
+        const recolored = expectOk(
+          await ctx.mcp.callTool('tab_groups', {
+            action: 'update',
+            groupId,
+            color,
+          }),
+          'tab_groups recolor',
+        )
+        expectGroupColor(recolored, groupId, color, 'tab_groups recolor reply')
+        expectGroupColor(
+          expectOk(await ctx.mcp.callTool('tab_groups', { action: 'list' })),
+          groupId,
+          color,
+          'tab_groups recolor list',
+        )
+      }
     },
   },
   {

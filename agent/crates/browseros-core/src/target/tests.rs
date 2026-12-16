@@ -1065,7 +1065,12 @@ async fn legacy_or_missing_metadata_never_admits_and_popup_ids_fail_before_mutat
         .ok_or("tab missing")?
         .remove("browserProfileId");
     let scoped = view(native.clone(), None).await;
-    assert!(scoped.list_pages().await?.pages.is_empty());
+    // Tab 0 lost only its profile meta; its window is still eligible, and
+    // absent page meta now passes (window eligibility proves profile+context).
+    // The popup tab (window meta incomplete) remains out of scope.
+    let listed = scoped.list_pages().await?;
+    assert_eq!(listed.pages.len(), 1, "{:?}", listed.pages);
+    assert_eq!(listed.pages[0].page_id, page_id(&scoped, 1).await?);
     let popup = page_id(&scoped, 3).await?;
     code(
         scoped
@@ -4352,6 +4357,206 @@ async fn bound_create_swap_during_load_with_concurrent_watcher_list() -> TestRes
     let fresh = bound.page(opened.page.page_id.clone()).await?;
     assert_eq!(fresh.tab_id, TabId(8));
     assert_eq!(fresh.target_id.as_str(), "tab-B");
+    Ok(())
+}
+
+/// Placement-absent is not placement-different (bound open): the create
+/// reply and creation receipt carry full placement, but every post-create
+/// `Browser.getTabInfo`/`Browser.getTabs` reply omits the
+/// window/profile/context sidecars. The open still succeeds (the window is
+/// preserved from the matched registry entry), the host's
+/// `with_expected_created_page` accepts the placement-absent supplied page,
+/// and `validate_expected_created_page` accepts the placement-absent fresh
+/// refresh — while a present-but-different profile still refuses
+/// `PageOutOfScope`.
+#[tokio::test]
+async fn bound_open_with_omitted_placement_sidecars_keeps_created_page_usable() -> TestResult {
+    let native = Native::new();
+    let bound = bound_window11(native.clone()).await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    *native
+        .creation_read_hold
+        .lock()
+        .map_err(|_| "hold poisoned")? = Some(release.clone());
+    let opening_view = bound.clone();
+    let opening = tokio::spawn(async move {
+        opening_view
+            .open_page("https://opened.test/", NewPageOptions::default())
+            .await
+    });
+    // The first readiness read after the create reply is held; strip the
+    // created tab's placement from every later native reply.
+    tokio::time::timeout(Duration::from_secs(30), native.dispatch_started.notified()).await?;
+    assert_eq!(native.calls("Browser.createTab").len(), 1);
+    {
+        let mut state = native.lock();
+        let tab = state
+            .tabs
+            .iter_mut()
+            .find(|tab| tab["tabId"] == 5)
+            .ok_or("created native tab missing")?;
+        let object = tab.as_object_mut().ok_or("tab is not an object")?;
+        object.remove("windowId");
+        object.remove("browserProfileId");
+        object.remove("liveBrowserContextId");
+    }
+    release.notify_one();
+    let opened = match tokio::time::timeout(Duration::from_secs(30), opening).await?? {
+        Ok(opened) => opened,
+        Err(err) => return Err(err.into()),
+    };
+    assert!(
+        matches!(opened.load, Some(Ok(_))),
+        "load with omitted placement: {:?}",
+        opened.load
+    );
+    // The omission really applied: no profile/context sidecars survive, and
+    // the window is the matched entry's, preserved across the omission.
+    assert_eq!(opened.page.tab_id, TabId(5));
+    assert_eq!(opened.page.browser_profile_id, None);
+    assert_eq!(opened.page.live_browser_context_id, None);
+    assert_eq!(opened.page.window_id, Some(WindowId(11)));
+
+    let supplied = bound.page(opened.page.page_id.clone()).await?;
+    assert_eq!(supplied.browser_profile_id, None);
+    assert_eq!(supplied.live_browser_context_id, None);
+    assert_eq!(supplied.window_id, Some(WindowId(11)));
+    let derived = bound.with_expected_created_page(&supplied)?;
+    derived.validate_expected_created_page().await?;
+    // No dispatch assertion here: this fixture has no updateTabGroup reply
+    // handler, so a bound group write cannot complete its reply projection
+    // regardless of the created-page gate asserted above.
+
+    // Present-but-different profile is still out of scope.
+    let mut foreign = supplied.clone();
+    foreign.browser_profile_id = Some(BrowserProfileId("sales".into()));
+    assert!(
+        matches!(
+            bound.with_expected_created_page(&foreign),
+            Err(CoreError::Target(TargetError::PageOutOfScope(_)))
+        ),
+        "present-different profile must stay PageOutOfScope"
+    );
+    Ok(())
+}
+
+/// Pair-swap during the load (the `load_opened` retry resolution): the
+/// create reply pair is current through setup, the tab pair is replaced
+/// while the load's attach is held, the first goto dies on the dead
+/// preliminary session, and `load_opened` retries on the committed tab.
+/// The creation receipt must become the committed incarnation core itself
+/// resolved, so the host's later `created_page()` ->
+/// `with_expected_created_page` succeeds — but a third-party target
+/// replacement landing after handout still fails `PageTargetChanged`.
+#[tokio::test]
+async fn bound_pair_swap_during_load_retains_committed_receipt() -> TestResult {
+    let native = Native::new();
+    let bound = bound_window11(native.clone()).await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    *native
+        .dispatch_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) =
+        Some(("Target.attachToTarget".into(), release.clone()));
+    let opening_view = bound.clone();
+    let opening = tokio::spawn(async move {
+        opening_view
+            .open_page("https://opened.test/", NewPageOptions::default())
+            .await
+    });
+    // The load's admission reaches attach and is held there (setup passed).
+    tokio::time::timeout(Duration::from_secs(30), native.dispatch_started.notified()).await?;
+    // Mid-load pair swap: preliminary tab 5 is replaced by committed tab 8.
+    {
+        let mut state = native.lock();
+        state.tabs.retain(|tab| tab["tabId"] != 5);
+        state.tabs.push(blank_tab(8, 11, "eng", "tab-B"));
+    }
+    let _ = bound.list_pages().await?;
+    *native
+        .dispatch_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    for _ in 0..5 {
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let opened = match tokio::time::timeout(Duration::from_secs(30), opening).await?? {
+        Ok(opened) => opened,
+        Err(err) => return Err(err.into()),
+    };
+    assert!(
+        matches!(opened.load, Some(Ok(_))),
+        "load retries on the committed incarnation: {:?}",
+        opened.load
+    );
+    let navigations = native.calls("Page.navigate");
+    assert_eq!(navigations.len(), 1, "exactly one navigation, on the retry");
+    assert_eq!(
+        navigations[0].session.as_ref().map(|s| s.as_str()),
+        Some("session-tab-B"),
+        "navigation ran on the committed tab's session"
+    );
+    assert_eq!(opened.page.tab_id, TabId(8));
+    assert_eq!(opened.page.target_id.as_str(), "tab-B");
+
+    // The receipt equals the committed incarnation afterwards: deriving the
+    // created-page view from the handed-back page succeeds and validates.
+    let supplied = bound.page(opened.page.page_id.clone()).await?;
+    let derived = bound.with_expected_created_page(&supplied)?;
+    derived.validate_expected_created_page().await?;
+    // (No group-write dispatch assertion: this fixture has no
+    // updateTabGroup reply handler for the bound reply projection to
+    // accept; the created-page gate itself is asserted here and below.)
+
+    // A third-party replacement after handout is never retained: deriving
+    // and validating both refuse it, and no group write is dispatched.
+    {
+        let mut state = native.lock();
+        let tab = state
+            .tabs
+            .iter_mut()
+            .find(|tab| tab["tabId"] == 8)
+            .ok_or("committed native tab missing")?;
+        tab["targetId"] = json!("third-party-target");
+    }
+    bound.session.pages.list().await?;
+    let replacement = bound
+        .session
+        .pages
+        .get_info(opened.page.page_id.clone())
+        .await
+        .ok_or("reconciled page missing")?;
+    assert_eq!(replacement.target_id.as_str(), "third-party-target");
+    assert!(
+        matches!(
+            bound.with_expected_created_page(&replacement),
+            Err(CoreError::Target(TargetError::PageTargetChanged(_)))
+        ),
+        "third-party replacement must not be adopted into the receipt"
+    );
+    assert!(
+        matches!(
+            derived.validate_expected_created_page().await,
+            Err(CoreError::Target(TargetError::PageTargetChanged(_)))
+        ),
+        "third-party replacement must fail validation"
+    );
+    let writes = native.calls("Browser.updateTabGroup").len();
+    assert!(
+        matches!(
+            derived
+                .cdp(
+                    "Browser.updateTabGroup",
+                    json!({"groupId":"eng-group","collapsed":false}),
+                    None,
+                )
+                .await,
+            Err(CoreError::Target(TargetError::PageTargetChanged(_)))
+        ),
+        "third-party replacement must refuse group writes"
+    );
+    assert_eq!(native.calls("Browser.updateTabGroup").len(), writes);
     Ok(())
 }
 

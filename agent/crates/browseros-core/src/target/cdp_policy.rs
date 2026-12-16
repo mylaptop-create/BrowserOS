@@ -592,11 +592,25 @@ impl BrowserView {
         let mut admitted = Vec::new();
         for id in tabs {
             let id = id.as_i64().ok_or_else(|| unsupported(method))?;
-            let page = all
-                .iter()
-                .find(|page| page.tab_id.0 == id)
-                .ok_or_else(|| unsupported(method))?;
-            admitted.push(self.page(page.page_id.clone()).await?);
+            if let Some(page) = all.iter().find(|page| page.tab_id.0 == id) {
+                admitted.push(self.page(page.page_id.clone()).await?);
+                continue;
+            }
+            // A just-created tab (this view's expected creation) can be missing
+            // from this listing while its browser pair-swap/prune settles.
+            // Admit it through the PageAccess adopt path instead of refusing
+            // `target_scope_unsupported`: `fresh_after_load` re-registers the
+            // same-tab incarnation when one exists and otherwise surfaces the
+            // typed `PageTargetChanged` the creation retry resolves on.
+            // Dispatch admission downstream still rechecks the admitted page.
+            if let Some(expected) = &self.expected_created_page
+                && expected.tab_id.0 == id
+            {
+                let access = super::page_access::PageAccess::new(self.clone(), expected.clone());
+                admitted.push(access.fresh_after_load().await?);
+                continue;
+            }
+            return Err(unsupported(method));
         }
         Ok(admitted)
     }
@@ -920,8 +934,9 @@ impl BrowserView {
                             && window["windowType"] == "normal"
                             && window["browserProfileId"]
                                 == live.scope.profile.browser_profile_id.as_str()
-                            && window["liveBrowserContextId"].as_str()
-                                == live.scope.context_id.as_ref().map(BrowserContextId::as_str)
+                            && (live.scope.context_id.is_none()
+                                || window["liveBrowserContextId"].as_str()
+                                    == live.scope.context_id.as_ref().map(BrowserContextId::as_str))
                     });
                 }
             }
@@ -936,16 +951,31 @@ impl BrowserView {
                         if let Some(tabs) = result["tabs"].as_array_mut() {
                             tabs.retain(|tab| {
                                 listing.pages.iter().any(|page| {
+                                    // Absent (or null) profile/context meta passes, mirroring
+                                    // `page_matches`; present-but-different still fails. The
+                                    // admitted listing page already proved its window eligible.
                                     tab["tabId"] == page.tab_id.0
                                         && tab["targetId"] == page.target_id.as_str()
-                                        && tab["browserProfileId"]
-                                            == live.scope.profile.browser_profile_id.as_str()
-                                        && tab["liveBrowserContextId"].as_str()
-                                            == live
-                                                .scope
-                                                .context_id
-                                                .as_ref()
-                                                .map(BrowserContextId::as_str)
+                                        && tab.get("browserProfileId").is_none_or(|value| {
+                                            value.is_null()
+                                                || value.as_str()
+                                                    == Some(
+                                                        live.scope
+                                                            .profile
+                                                            .browser_profile_id
+                                                            .as_str(),
+                                                    )
+                                        })
+                                        && tab.get("liveBrowserContextId").is_none_or(|value| {
+                                            value.is_null()
+                                                || live.scope.context_id.is_none()
+                                                || value.as_str()
+                                                    == live
+                                                        .scope
+                                                        .context_id
+                                                        .as_ref()
+                                                        .map(BrowserContextId::as_str)
+                                        })
                                         && tab["windowId"].as_i64()
                                             == page.window_id.map(|window| window.0)
                                 })
@@ -956,12 +986,13 @@ impl BrowserView {
                         if let Some(targets) = result["targetInfos"].as_array_mut() {
                             targets.retain(|target| {
                                 target["type"] == "page"
-                                    && target["browserContextId"].as_str()
-                                        == live
-                                            .scope
-                                            .context_id
-                                            .as_ref()
-                                            .map(BrowserContextId::as_str)
+                                    && (live.scope.context_id.is_none()
+                                        || target["browserContextId"].as_str()
+                                            == live
+                                                .scope
+                                                .context_id
+                                                .as_ref()
+                                                .map(BrowserContextId::as_str))
                                     && listing
                                         .pages
                                         .iter()
@@ -1002,12 +1033,21 @@ impl BrowserView {
                 let listing = self.list_pages().await?;
                 let scope = self.scope()?.ok_or_else(|| unsupported(method))?;
                 let admitted = listing.pages.iter().any(|page| {
+                    // Same absent-meta relaxation as the getTabs projection above.
                     result["tab"]["targetId"] == page.target_id.as_str()
                         && result["tab"]["tabId"] == page.tab_id.0
-                        && result["tab"]["browserProfileId"]
-                            == scope.profile.browser_profile_id.as_str()
-                        && result["tab"]["liveBrowserContextId"].as_str()
-                            == scope.context_id.as_ref().map(BrowserContextId::as_str)
+                        && result["tab"].get("browserProfileId").is_none_or(|value| {
+                            value.is_null()
+                                || value.as_str() == Some(scope.profile.browser_profile_id.as_str())
+                        })
+                        && result["tab"]
+                            .get("liveBrowserContextId")
+                            .is_none_or(|value| {
+                                value.is_null()
+                                    || scope.context_id.is_none()
+                                    || value.as_str()
+                                        == scope.context_id.as_ref().map(BrowserContextId::as_str)
+                            })
                         && result["tab"]["windowId"].as_i64()
                             == page.window_id.map(|window| window.0)
                 });

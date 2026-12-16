@@ -1,7 +1,7 @@
 use crate::{
     CoreError, PageId, PageJs,
     page_signals::{DocumentMark, DocumentSince, PageSignals},
-    pages::{PageManager, PageSession},
+    pages::{PageManager, PageSession, incarnation_is_stale},
     target::page_access::PageAccess,
     timeouts,
 };
@@ -78,6 +78,49 @@ impl Navigation {
         }
     }
 
+    /// Whether `err` is the browser refusing because the session/target is
+    /// gone — refused *before* anything ran, so one retry on a fresh
+    /// attachment cannot replay a command. A `Timeout` is never a refusal:
+    /// the command may have run and gone unanswered, so it never retries.
+    fn refusal_is_retryable(err: &CoreError) -> bool {
+        !matches!(err, CoreError::Cdp(CdpError::Timeout { .. })) && incarnation_is_stale(err)
+    }
+
+    /// Acquires a page session, retrying the acquisition once when it fails
+    /// stale. Nothing was sent on that path, so the re-read is safe; a bound
+    /// view's admission still re-checks the same target on the retry (the
+    /// access target is never re-seeded here).
+    async fn acquire_page_session(&self) -> Result<PageSession, CoreError> {
+        match self.page_session().await {
+            Ok(page) => Ok(page),
+            Err(err) if Self::refusal_is_retryable(&err) => self.page_session().await,
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Sends one command on `page`, returning the session it ran on, the
+    /// document mark taken just before it and its reply. On a refusal-class
+    /// error only, the session is re-acquired and the command goes once
+    /// more on the fresh attachment; a timeout or any other error
+    /// propagates, so a command that may have run is never sent again.
+    async fn send_on_page<R: DeserializeOwned>(
+        &self,
+        page: PageSession,
+        method: &str,
+        params: Value,
+    ) -> Result<(PageSession, DocumentMark, R), CoreError> {
+        let mark = self.page_signals.document_mark(&self.page_id);
+        match page.session.send(method, params.clone()).await {
+            Err(err) if Self::refusal_is_retryable(&err) => {
+                let page = self.acquire_page_session().await?;
+                let mark = self.page_signals.document_mark(&self.page_id);
+                let reply = page.session.send(method, params).await?;
+                Ok((page, mark, reply))
+            }
+            reply => Ok((page, mark, reply?)),
+        }
+    }
+
     /// Sends a navigation command, returning the session it ran on, the document mark taken
     /// just before it and its reply. Chromium refuses a command on a dead session before it
     /// runs, and that refusal already evicted the session, so the command goes once more on a
@@ -87,17 +130,8 @@ impl Navigation {
         method: &str,
         params: Value,
     ) -> Result<(PageSession, DocumentMark, R), CoreError> {
-        let page = self.page_session().await?;
-        let mark = self.page_signals.document_mark(&self.page_id);
-        match page.session.send(method, params.clone()).await {
-            Err(CoreError::Cdp(CdpError::SessionGone)) => {
-                let page = self.page_session().await?;
-                let mark = self.page_signals.document_mark(&self.page_id);
-                let reply = page.session.send(method, params).await?;
-                Ok((page, mark, reply))
-            }
-            reply => Ok((page, mark, reply?)),
-        }
+        let page = self.acquire_page_session().await?;
+        self.send_on_page(page, method, params).await
     }
 
     /// Navigates and waits for the page to arrive. A URL the browser could not load (an
@@ -191,10 +225,14 @@ impl Navigation {
             access.fresh().await?;
         }
         self.throw_if_dialog_open()?;
-        let page = self.page_session().await?;
-        let history: NavigationHistory = page
-            .session
-            .send("Page.getNavigationHistory", json!({}))
+        // Both sends go through the same once-retry as `send_navigation`:
+        // a stale acquisition re-reads once (nothing sent), and a
+        // refusal-class send failure re-sends once on a fresh attachment —
+        // never a timeout, which may already have run. The session each
+        // send actually ran on is the one the load wait then polls.
+        let page = self.acquire_page_session().await?;
+        let (page, _, history): (PageSession, DocumentMark, NavigationHistory) = self
+            .send_on_page(page, "Page.getNavigationHistory", json!({}))
             .await?;
         let entry = history
             .current_index
@@ -204,10 +242,9 @@ impl Navigation {
         let Some(entry) = entry else {
             return Ok(false);
         };
-        let mark = self.page_signals.document_mark(&self.page_id);
-        let _: Value = page
-            .session
-            .send(
+        let (page, mark, _): (PageSession, DocumentMark, Value) = self
+            .send_on_page(
+                page,
                 "Page.navigateToHistoryEntry",
                 json!({ "entryId": entry.id }),
             )

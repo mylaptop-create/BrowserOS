@@ -388,6 +388,7 @@ async fn ensure_captured_tab_group(
     // Re-admit the actual page before delayed mutation. Closing/replacing the
     // context or dragging the tab must fail the captured view, never reroute it.
     let Ok(mut page) = browser.page(PageId(created.page_id)).await else {
+        eprintln!("DEBUG ensure browser.page failed");
         return;
     };
     let Some(window_id) = captured.page.window_id else {
@@ -520,6 +521,7 @@ async fn ensure_captured_tab_group(
         let group_id = match result {
             Ok(result) => result_group_id(&result),
             Err(error) => {
+                eprintln!("DEBUG ensure create failed: {error:?}");
                 warn!(%error, "captured tab group create failed");
                 return;
             }

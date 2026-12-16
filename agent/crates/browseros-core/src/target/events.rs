@@ -2,8 +2,27 @@
 //! frame belongs to the captured scope. A relay exits as soon as its last subscriber drops.
 use super::*;
 use std::collections::HashSet;
+use tokio::sync::mpsc;
 
 impl BrowserView {
+    /// Targeted (unbounded, drop-nothing) receivers for the two browser-wide download
+    /// events, on this view's connection. `FileTransfers::download` subscribes through
+    /// here after enabling downloads and before its click, and holds both receivers for
+    /// the whole call: the scoped broadcast relay below filters through a 128-slot ring
+    /// whose lag can lose `Browser.downloadWillBegin` before a click returns, while an
+    /// unbounded targeted channel cannot lag.
+    pub(crate) fn download_events(
+        &self,
+    ) -> (
+        mpsc::UnboundedReceiver<CdpEvent>,
+        mpsc::UnboundedReceiver<CdpEvent>,
+    ) {
+        (
+            self.session
+                .cdp_events_targeted("Browser.downloadWillBegin"),
+            self.session.cdp_events_targeted("Browser.downloadProgress"),
+        )
+    }
     pub(super) fn scoped_events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
         // Only a genuinely unbound view (older native, host infrastructure) gets the global
         // stream. A capture that failed, including an unusable default, relays nothing.
@@ -35,7 +54,25 @@ impl BrowserView {
                         }
                     }
                     Ok(false) => {}
-                    Err(_) => break,
+                    // Transient per-event admission failures (a page snapshot racing
+                    // navigation, a transient getFrameTree refusal) skip this event
+                    // and keep relaying. Terminal scope failures (profile gone,
+                    // target replaced, connection epoch changed) exit the relay so
+                    // subscribers learn the capture is stale instead of waiting
+                    // forever — pinned by the stale-context projection test.
+                    Err(error) => {
+                        let terminal = matches!(
+                            error,
+                            CoreError::Target(
+                                TargetError::ProfileGone(_) | TargetError::PageTargetChanged(_)
+                            ) | CoreError::Cdp(
+                                browseros_cdp::CdpError::ConnectionEpochChanged { .. }
+                            )
+                        );
+                        if terminal {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -63,12 +100,23 @@ impl BrowserView {
                 let Some(frame) = event.params["frameId"].as_str() else {
                     return Ok(false);
                 };
-                for page in self.list_pages().await?.pages {
-                    let session = self.page_session(page.page_id.clone()).await?;
-                    let tree = session
+                // Per-page failures skip that page only: one tab mid-navigation or
+                // mid-attach must neither abort admission for this event nor kill
+                // the relay before the page that owns the frame is reached.
+                let Ok(listing) = self.list_pages().await else {
+                    return Ok(false);
+                };
+                for page in listing.pages {
+                    let Ok(session) = self.page_session(page.page_id.clone()).await else {
+                        continue;
+                    };
+                    let Ok(tree) = session
                         .session
                         .send_value("Page.getFrameTree", json!({}))
-                        .await?;
+                        .await
+                    else {
+                        continue;
+                    };
                     // Remote frames can be absent from getFrameTree. Resolve their DOM owner
                     // through this same captured page capability before admitting a GUID.
                     let belongs = contains_frame(&tree["frameTree"], frame)

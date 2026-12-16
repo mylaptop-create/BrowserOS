@@ -208,12 +208,23 @@ impl CapturedScope {
             && self.pin().is_none_or(|pin| pin.0 == window.info.window_id)
     }
     fn page_matches(&self, page: &PageInfo, windows: &[NativeWindow]) -> bool {
+        // Absent meta passes; present-but-different fails — on EITHER side. The
+        // captured scope may itself carry no context id (Default capture), in
+        // which case a page presenting one must not be filtered out: the
+        // eligible-window conjunct below still proves profile (and context
+        // whenever the profile reports one).
         !crate::connection::EXCLUDED_URL_PREFIXES
             .iter()
             .any(|prefix| page.url.starts_with(prefix))
-            && page.browser_profile_id.as_ref() == Some(&self.profile.browser_profile_id)
-            && self.context_id.is_some()
-            && page.live_browser_context_id == self.context_id
+            && page
+                .browser_profile_id
+                .as_ref()
+                .is_none_or(|profile| profile == &self.profile.browser_profile_id)
+            && page.live_browser_context_id.as_ref().is_none_or(|context| {
+                self.context_id
+                    .as_ref()
+                    .is_none_or(|scope_context| scope_context == context)
+            })
             && page.window_id.is_some_and(|id| {
                 windows
                     .iter()
@@ -232,8 +243,10 @@ impl CapturedScope {
 fn eligible(window: &NativeWindow, profile: &BrowserProfileInfo) -> bool {
     window.raw["windowType"] == "normal"
         && window.meta.browser_profile_id.as_ref() == Some(&profile.browser_profile_id)
-        && profile.browser_context_id.is_some()
-        && window.meta.live_browser_context_id == profile.browser_context_id
+        && profile
+            .browser_context_id
+            .as_ref()
+            .is_none_or(|context| window.meta.live_browser_context_id.as_ref() == Some(context))
 }
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, CoreError> {
     serde_json::from_value(value).map_err(|err| CoreError::Message(err.to_string()))
@@ -298,6 +311,34 @@ async fn fresh_creation_ready(access: &PageAccess) -> Result<PageInfo, CoreError
             }
         }
     }
+}
+
+/// Whether a group-join attempt failed in the pair-swap class: the tab the
+/// attempt named was replaced (or momentarily pruned) between the freshness
+/// read and dispatch, so a committed-incarnation re-resolution may recover it.
+/// A native group failure (e.g. the group vanished, answered as a plain CDP
+/// protocol error) is deliberately not in this class: it keeps the existing
+/// group-gone mapping and close-on-failure contract immediately.
+fn group_join_retryable(error: &CoreError) -> bool {
+    matches!(error, CoreError::Target(TargetError::PageTargetChanged(_)))
+        || matches!(
+            error,
+            CoreError::Target(TargetError::CdpUnsupported { method })
+                if method.as_str() == "Browser.addTabsToGroup"
+        )
+        || matches!(
+            error,
+            CoreError::Cdp(CdpError::Protocol { message, .. })
+                if message.to_ascii_lowercase().contains("no tab with given id")
+        )
+        || error.to_string().contains("No tab with given id")
+        // A just-created entry pruned from a concurrent listing surfaces from
+        // dispatch admission as UnknownPage; it is the same transient window
+        // `fresh_creation_ready` already polls through.
+        || matches!(
+            error,
+            CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_)
+        )
 }
 
 impl BrowserView {
@@ -523,6 +564,106 @@ impl BrowserView {
             .await?;
         Ok(Some(committed))
     }
+    /// Replace the creation receipt for `committed`'s page id with the
+    /// committed incarnation, under the creation's own epoch `guard`.
+    /// Placement fields the committed reply omits (window/profile/context,
+    /// an empty url) are merged from the existing receipt snapshot — the
+    /// same fallback `resolve_committed_creation` applies from the creation
+    /// reply — so the retained receipt never loses placement the creation
+    /// itself proved. Callers must only pass incarnations core itself
+    /// resolved during the current open (committed-incarnation resolution
+    /// in `load_opened`/the group-join retry); a third-party replacement
+    /// landing after handout is never passed here and keeps failing the
+    /// receipt check in `with_expected_created_page`.
+    fn retain_committed_incarnation(
+        &self,
+        committed: &PageInfo,
+        guard: &crate::connection::EpochGuard,
+    ) -> Result<PageInfo, CoreError> {
+        let mut merged = committed.clone();
+        if let Ok(receipts) = self.creation_receipts.read()
+            && let Some(snapshot) = receipts.get(&committed.page_id).map(|c| c.original.clone())
+        {
+            if merged.window_id.is_none() {
+                merged.window_id = snapshot.window_id;
+            }
+            if merged.browser_profile_id.is_none() {
+                merged.browser_profile_id = snapshot.browser_profile_id.clone();
+            }
+            if merged.live_browser_context_id.is_none() {
+                merged.live_browser_context_id = snapshot.live_browser_context_id.clone();
+            }
+            if merged.url.is_empty() {
+                merged.url.clone_from(&snapshot.url);
+            }
+        }
+        if let Ok(mut receipts) = self.creation_receipts.write() {
+            receipts.remove(&committed.page_id);
+        }
+        self.retain_created_page(PageCreation {
+            original: merged.clone(),
+            guard: guard.clone(),
+        })?;
+        Ok(merged)
+    }
+    /// The epoch guard a `load_opened` committed-incarnation retention must
+    /// reuse: the creation receipt's own guard when one exists (both bound
+    /// setup and unbound creation retain it before the load), else the
+    /// loading access's guard, else this view's.
+    fn load_committed_guard(
+        &self,
+        page_id: &PageId,
+        access: &PageAccess,
+    ) -> Option<crate::connection::EpochGuard> {
+        if let Ok(receipts) = self.creation_receipts.read()
+            && let Some(guard) = receipts.get(page_id).map(|c| c.guard.clone())
+        {
+            return Some(guard);
+        }
+        access
+            .epoch_guard()
+            .ok()
+            .flatten()
+            .or_else(|| self.epoch_guard().ok().flatten())
+    }
+    /// Best-effort receipt retention for an incarnation `load_opened`
+    /// itself resolved during this open: returns the merged committed info
+    /// (absent placement filled from the creation snapshot) and leaves the
+    /// original `committed` untouched when no guard is available or the
+    /// retention is refused, so the load's outcome never changes shape.
+    fn retain_load_committed_incarnation(
+        &self,
+        committed: &PageInfo,
+        access: &PageAccess,
+    ) -> PageInfo {
+        let Some(guard) = self.load_committed_guard(&committed.page_id, access) else {
+            return committed.clone();
+        };
+        self.retain_committed_incarnation(committed, &guard)
+            .unwrap_or_else(|_| committed.clone())
+    }
+    /// [`Self::resolve_committed_creation`] plus receipt replacement, for the
+    /// group-join retry: when the browser commits a further incarnation while
+    /// setup is joining the group, the preliminary receipt must be replaced by
+    /// the committed one before `with_expected_created_page` can rebuild the
+    /// creating view from it — the strict receipt check would otherwise refuse
+    /// the very incarnation resolution just proved. The epoch guard stays the
+    /// creation's own. `Ok(None)` (original tab still listed, or no unique
+    /// committed candidate) leaves the existing receipt untouched.
+    async fn resolve_and_retain_committed_creation(
+        &self,
+        creation: &PageCreation,
+        before_tabs: &BTreeSet<TabId>,
+    ) -> Result<Option<PageInfo>, CoreError> {
+        let Some(committed) = self
+            .resolve_committed_creation(&creation.original, before_tabs)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let retained = self.retain_committed_incarnation(&committed, &creation.guard)?;
+        Ok(Some(retained))
+    }
     pub fn unbound(session: Arc<BrowserSession>, unbound_default_window: Option<WindowId>) -> Self {
         Self {
             initial_epoch: session.connection().connection_epoch(),
@@ -695,8 +836,17 @@ impl BrowserView {
         if let Some(scope) = self.scope()? {
             scope.context()?;
             self.check_epoch(scope)?;
-            if created.browser_profile_id.as_ref() != Some(&scope.profile.browser_profile_id)
-                || created.live_browser_context_id != scope.context_id
+            // Placement absent is not placement different: a supplied page
+            // whose listing omitted profile/context sidecars still matches
+            // this scope; one carrying a different profile/context does not.
+            if !created
+                .browser_profile_id
+                .as_ref()
+                .is_none_or(|profile| profile == &scope.profile.browser_profile_id)
+                || !created
+                    .live_browser_context_id
+                    .as_ref()
+                    .is_none_or(|context| Some(context) == scope.context_id.as_ref())
                 || scope
                     .pin()
                     .is_some_and(|pin| created.window_id != Some(pin))
@@ -711,12 +861,12 @@ impl BrowserView {
             .get(&created.page_id)
             .cloned();
         if let Some(original) = &receipt
-            && !original.original.same_incarnation(created)
+            && !original.original.placement_compatible(created)
         {
             return Err(TargetError::PageTargetChanged(original.original.page_id.clone()).into());
         }
         if let Some(expected) = &self.expected_created_page
-            && !expected.same_incarnation(created)
+            && !expected.placement_compatible(created)
         {
             return Err(TargetError::PageTargetChanged(expected.page_id.clone()).into());
         }
@@ -806,7 +956,15 @@ impl BrowserView {
             .refresh_with_epoch(expected.page_id.clone(), self.epoch_guard()?)
             .await?
             .ok_or_else(|| TargetError::PageTargetChanged(expected.page_id.clone()))?;
-        if !expected.same_incarnation(&fresh) {
+        // Tab identity plus placement compatibility: a fresh reply that
+        // omits window/profile/context still describes the created tab
+        // (placement absent is not placement different), while a
+        // present-but-different window/profile/context — or a different
+        // tab/target, even if the tabId or pageId survived — is a
+        // replacement (pinned by created_page_constraint_*). Pair-swap
+        // recovery lives in the group-join retry loop and `load_opened`
+        // via resolve_committed_creation, not here.
+        if !expected.placement_compatible(&fresh) {
             return Err(TargetError::PageTargetChanged(expected.page_id.clone()).into());
         }
         Ok(())
@@ -1663,8 +1821,12 @@ impl BrowserView {
 
     /// Closes a tab a failed open created and drops what the registry kept for it.
     async fn discard_failed_open(&self, target: &str) {
+        // Raw ungated send, mirroring scoped_root_cdp's own created-tab cleanup:
+        // the close itself must not go through scoped `cdp()` admission, which
+        // can refuse `Browser.closeTab` for the very listing/placement gap that
+        // failed the open and leak the ownerless tab. Best-effort by design.
         let _ = self
-            .cdp("Browser.closeTab", json!({"targetId": target}), None)
+            .send_at_capture("Browser.closeTab", json!({"targetId": target}), None)
             .await;
         if let Ok(mut receipts) = self.creation_receipts.write() {
             receipts.retain(|_, creation| creation.original.target_id.as_str() != target);
@@ -1747,25 +1909,71 @@ impl BrowserView {
         // page_access(PageId) here would adopt a replacement reconciled during that await.
         let setup = async {
             self.retain_created_page(creation.clone())?;
-            let creating_view = self.with_expected_created_page(&creation.original)?;
-            let access = PageAccess::new(creating_view.clone(), creation.original.clone());
+            let mut creating_view = self.with_expected_created_page(&creation.original)?;
+            let mut access = PageAccess::new(creating_view.clone(), creation.original.clone());
             if let Some(group) = &tab_group_id {
-                let fresh = fresh_creation_ready(&access).await?;
-                let joined = creating_view
-                    .cdp(
-                        "Browser.addTabsToGroup",
-                        json!({"groupId":group,"tabIds":[fresh.tab_id.0]}),
-                        None,
-                    )
-                    .await;
-                if let Err(error) = joined {
-                    // Chromium can drop the group between the admission check and the join, and
-                    // then answers with a plain CDP error. Report that as the group being gone.
-                    let mapped = match self.validate_group(group, None).await {
-                        Err(gone @ CoreError::Target(TargetError::GroupOutOfScope(_))) => gone,
-                        _ => error,
-                    };
-                    Err::<(), CoreError>(mapped)?;
+                // Bounded retry for the pair-swap window between the freshness
+                // read and the join dispatch: each attempt re-runs
+                // `fresh_creation_ready`, then the join. A pair-swap-class
+                // failure re-resolves the committed incarnation once per
+                // attempt; a committed tab replaces the receipt and rebuilds
+                // the creating view/access before the next attempt names its
+                // tab id. Non-pair-swap failures (a group Chromium dropped
+                // mid-join answers as a plain CDP error) keep the existing
+                // group-gone mapping and return at once.
+                const MAX_ATTEMPTS: usize = 5;
+                let mut attempt = 0;
+                loop {
+                    attempt += 1;
+                    // Freshness failure is terminal (pre-existing contract): the tab
+                    // was already replaced before the join, and committed-incarnation
+                    // resolution ran once before setup. Only join-dispatch failures
+                    // retry, and only when a committed incarnation was re-resolved —
+                    // re-polling readiness five times would just burn the budget.
+                    let fresh = fresh_creation_ready(&access).await?;
+                    match creating_view
+                        .cdp(
+                            "Browser.addTabsToGroup",
+                            json!({"groupId":group,"tabIds":[fresh.tab_id.0]}),
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(_) => break,
+                        Err(error) => {
+                            let error_fallback = error.clone();
+                            if !group_join_retryable(&error) || attempt >= MAX_ATTEMPTS {
+                                let mapped = match self.validate_group(group, None).await {
+                                    Err(
+                                        gone @ CoreError::Target(TargetError::GroupOutOfScope(_)),
+                                    ) => gone,
+                                    _ => error,
+                                };
+                                Err::<(), CoreError>(mapped)?;
+                            }
+                            match self
+                                .resolve_and_retain_committed_creation(&creation, before_tabs)
+                                .await
+                            {
+                                Ok(Some(committed)) => {
+                                    creating_view = self.with_expected_created_page(&committed)?;
+                                    access = PageAccess::new(creating_view.clone(), committed);
+                                }
+                                _ => {
+                                    let mapped = match self.validate_group(group, None).await {
+                                        Err(
+                                            gone @ CoreError::Target(TargetError::GroupOutOfScope(
+                                                _,
+                                            )),
+                                        ) => gone,
+                                        _ => error_fallback,
+                                    };
+                                    Err::<(), CoreError>(mapped)?;
+                                }
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    }
                 }
             }
             let settled = fresh_creation_ready(&access).await?;
@@ -1877,7 +2085,12 @@ impl BrowserView {
                 Err(_) => None,
             };
             if let Some(committed) = resolved {
-                page = committed;
+                // Core resolved this incarnation during this open, so the
+                // creation receipt becomes it: retaining the preliminary
+                // receipt would make the host's `created_page()` fail every
+                // later `with_expected_created_page` with PageTargetChanged
+                // and no default group would ever be created.
+                page = self.retain_load_committed_incarnation(&committed, &access);
                 self.session.pages.drop_cached_session(&page).await;
                 // Re-seed the capability from the committed registry entry:
                 // the original access is pinned to the preliminary
@@ -1902,7 +2115,20 @@ impl BrowserView {
         // refused (entry swap, unloadable URL) keeps the strict readback, so a
         // pre-load replacement is never adopted here.
         let page = match &load {
-            Ok(_) => access.fresh_after_load().await.unwrap_or(page),
+            Ok(_) => match access.fresh_after_load().await {
+                Ok(adopted) => {
+                    // Exit adoption resolved a different incarnation for
+                    // this tab during this load: retain it as the creation
+                    // receipt (see the retry retention above). An unchanged
+                    // incarnation keeps the original receipt untouched.
+                    if page.same_tab_incarnation(&adopted) {
+                        adopted
+                    } else {
+                        self.retain_load_committed_incarnation(&adopted, &access)
+                    }
+                }
+                Err(_) => page,
+            },
             Err(_) => match access.fresh().await {
                 Ok(fresh) => fresh,
                 Err(_) => {
@@ -1921,7 +2147,14 @@ impl BrowserView {
                             .flatten(),
                         None => None,
                     };
-                    resolved.unwrap_or(page)
+                    // Core resolved this incarnation during this open, so
+                    // it also becomes the creation receipt (see the retry
+                    // retention above); the load error still stands.
+                    resolved
+                        .map(|committed| {
+                            self.retain_load_committed_incarnation(&committed, &access)
+                        })
+                        .unwrap_or(page)
                 }
             },
         };

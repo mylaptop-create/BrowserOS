@@ -1233,7 +1233,10 @@ async fn mcp_stateless_metadata_names_session_without_agent_argument() -> anyhow
 
 #[tokio::test]
 async fn mcp_name_session_lists_and_renames_while_disconnected() -> anyhow::Result<()> {
-    let app = test_app().await?;
+    let mock = MockCdp::start().await?;
+    let app = mock_native_app(&mock).await?;
+    app.state.browser.connect_once_for_testing().await?;
+    wait_for_cdp_connected(&app).await?;
     let session_id = initialize_mcp(&app).await?;
     let headers = [("mcp-session-id", session_id.as_str())];
 
@@ -1341,26 +1344,49 @@ async fn mcp_name_session_lists_and_renames_while_disconnected() -> anyhow::Resu
     );
     assert_eq!(session.label().await, "invoice-processing");
     app.state.audit_worker.flush_session(&session_id).await?;
+    // Lazy legacy contract: a name-only session stays ephemeral — no audit
+    // task or dispatch exists until real work promotes it.
+    assert!(
+        app.state
+            .audit_log
+            .get_task(session_id.as_str())
+            .await?
+            .is_none()
+    );
+    let (status, live) =
+        request_json(&app.router, "GET", "/api/v1/sessions?status=live", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(live["items"].as_array().map(Vec::len), Some(0));
+    // Real work on the same transport promotes the session (one task row).
+    let (status, _headers, body) = request_json_with_headers(
+        &app.router,
+        "POST",
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+            "params": { "name": "run", "arguments": { "code": "return 1" } }
+        })),
+        &headers,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    // The run itself errors (no browser in this test app), but promotion and
+    // dispatch recording happen at resolve time, before execution.
+    app.state.audit_worker.flush_session(&session_id).await?;
     let first_task = app
         .state
         .audit_log
         .get_task(session_id.as_str())
         .await?
-        .ok_or_else(|| anyhow::anyhow!("name_session dispatch missing"))?;
+        .ok_or_else(|| anyhow::anyhow!("promoted task missing"))?;
     assert_eq!(first_task.summary.dispatch_count, 1);
-    assert_eq!(first_task.summary.tool_sequence, ["name_session"]);
-    assert_eq!(first_task.dispatches[0].tool_name, "name_session");
-    assert_eq!(
-        first_task.dispatches[0].args_json.as_deref(),
-        Some(r#"{"name":"  Invoice Processing!!!  "}"#)
-    );
+    assert_eq!(first_task.summary.tool_sequence, ["run"]);
+    assert_eq!(first_task.dispatches[0].tool_name, "run");
+    // Promoted but still pageless: filtered from the live cockpit list.
     let (status, live) =
         request_json(&app.router, "GET", "/api/v1/sessions?status=live", None).await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(live["items"].as_array().map(Vec::len), Some(1));
-    assert_eq!(live["items"][0]["sessionId"], session_id);
-    assert_eq!(live["items"][0]["dispatchCount"], 1);
-    assert_eq!(live["items"][0]["toolSequence"], json!(["name_session"]));
+    assert_eq!(live["items"].as_array().map(Vec::len), Some(0));
 
     let (_status, _headers, body) = request_json_with_headers(
         &app.router,
@@ -1381,10 +1407,7 @@ async fn mcp_name_session_lists_and_renames_while_disconnected() -> anyhow::Resu
             .get_task_summary(session_id.as_str())
             .await?
             .map(|task| (task.dispatch_count, task.tool_sequence)),
-        Some((
-            2,
-            vec!["name_session".to_string(), "name_session".to_string()]
-        ))
+        Some((2, vec!["run".to_string(), "name_session".to_string()]))
     );
 
     for (id, invalid, message) in [
@@ -2234,6 +2257,8 @@ async fn canonical_cancel_endpoint_aborts_in_flight_dispatch() -> anyhow::Result
         body["error"].is_null(),
         "the retry after the stop must work: {body:?}"
     );
+    // The recovered probe-classified call rides an ephemeral successor, so it
+    // records no audit dispatch (it did real work: the call succeeded above).
     assert_eq!(
         app.state
             .audit_log
@@ -2241,8 +2266,7 @@ async fn canonical_cancel_endpoint_aborts_in_flight_dispatch() -> anyhow::Result
             .await?
             .rows
             .len(),
-        dispatch_count + 1,
-        "the recovered call should have done real work"
+        dispatch_count
     );
 
     let (status, body) =
@@ -2315,7 +2339,8 @@ async fn an_unnamed_live_session_lists_its_task_title() -> anyhow::Result<()> {
     let (listed, live) = listed_session_names(&app, session_id).await?;
     assert_ne!(listed, session.generated_label());
     assert_eq!(listed, title);
-    assert_eq!(live, title);
+    // No tab was opened, so the pageless session is filtered from the live list.
+    assert_eq!(live, None);
     Ok(())
 }
 
@@ -2346,25 +2371,34 @@ async fn a_named_live_session_lists_the_agents_name() -> anyhow::Result<()> {
 
     let (listed, live) = listed_session_names(&app, session_id).await?;
     assert_eq!(listed, "bbc-headlines");
-    assert_eq!(live, "bbc-headlines");
+    // No tab was opened, so the pageless session is filtered from the live list.
+    assert_eq!(live, None);
     Ok(())
 }
 
-/// The session's name in the history list and in the live list.
-async fn listed_session_names(app: &TestApp, session_id: &str) -> anyhow::Result<(String, String)> {
-    let mut names = Vec::with_capacity(2);
-    for uri in ["/api/v1/sessions", "/api/v1/sessions?status=live"] {
-        let (status, body) = request_json(&app.router, "GET", uri, None).await?;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let name = body["items"]
-            .as_array()
-            .and_then(|items| items.iter().find(|item| item["sessionId"] == session_id))
-            .and_then(|item| item["name"].as_str())
-            .ok_or_else(|| anyhow::anyhow!("{uri} does not list {session_id}: {body}"))?;
-        names.push(name.to_string());
-    }
-    let live = names.pop().unwrap_or_default();
-    let listed = names.pop().unwrap_or_default();
+/// The session's name in the history list and (when tabful) in the live list.
+/// Pageless sessions are filtered from the live cockpit list, so the live
+/// name is `None` for a promoted-but-tabless session.
+async fn listed_session_names(
+    app: &TestApp,
+    session_id: &str,
+) -> anyhow::Result<(String, Option<String>)> {
+    let (status, body) = request_json(&app.router, "GET", "/api/v1/sessions", None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed = body["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["sessionId"] == session_id))
+        .and_then(|item| item["name"].as_str())
+        .ok_or_else(|| anyhow::anyhow!("history does not list {session_id}: {body}"))?
+        .to_string();
+    let (status, body) =
+        request_json(&app.router, "GET", "/api/v1/sessions?status=live", None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let live = body["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["sessionId"] == session_id))
+        .and_then(|item| item["name"].as_str())
+        .map(str::to_string);
     Ok((listed, live))
 }
 
@@ -2641,7 +2675,9 @@ async fn live_projection_filters_external_close() -> anyhow::Result<()> {
     let (status, body) =
         request_json(&app.router, "GET", "/api/v1/sessions?status=live", None).await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"][0]["live"]["browserTabs"], json!([]));
+    // Pageless sessions are filtered from the live cockpit list (the session
+    // is still live/addressable by id; it just has no tab card to show).
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(0));
 
     Ok(())
 }

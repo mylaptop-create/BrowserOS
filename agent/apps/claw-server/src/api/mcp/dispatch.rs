@@ -865,6 +865,99 @@ mod tests {
         Ok(())
     }
 
+    /// Omitted placement sidecars are not a different placement: after the
+    /// open, every native reply for the created tab omits
+    /// window/profile/context. Automatic grouping still captures the created
+    /// page, groups it and records the session group; explicit grouping
+    /// still leaves it ungrouped and unrecorded.
+    #[tokio::test]
+    async fn tests_that_automatic_grouping_survives_omitted_placement_sidecars()
+    -> anyhow::Result<()> {
+        use crate::{
+            api::mcp::test_support::{ProfileConnection, current_session, tool_call_with_behavior},
+            config::{Behavior, ServerMode, TabGrouping},
+        };
+        let url = "https://synthetic.test/omitted-placement";
+        for tab_grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
+            let native = ProfileConnection::new().with_default_profile();
+            let browser = current_session(native.clone());
+            browser.pages.list().await?;
+            let mut call = tool_call_with_behavior(
+                "tabs",
+                json!({"action": "new", "url": url}),
+                ServerMode::Hosted,
+                Behavior {
+                    tab_grouping,
+                    ..Behavior::default()
+                },
+            )
+            .await?;
+            call.browser_session = Some(browser.clone());
+            call.view = Some(BrowserView::capture(browser.clone(), None, None).await);
+            let result = dispatch_tool_call(call.clone()).await?;
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+            let page = browser
+                .pages
+                .list()
+                .await?
+                .into_iter()
+                .find(|page| page.url == url)
+                .ok_or_else(|| anyhow::anyhow!("{url} was not opened"))?;
+            // Post-create, native replies for this tab omit placement.
+            {
+                let mut tabs = native.tabs.lock().unwrap_or_else(|p| p.into_inner());
+                let tab = tabs
+                    .iter_mut()
+                    .find(|tab| tab["tabId"] == page.tab_id.0)
+                    .ok_or_else(|| anyhow::anyhow!("created tab missing"))?;
+                let object = tab
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow::anyhow!("tab is not an object"))?;
+                object.remove("windowId");
+                object.remove("browserProfileId");
+                object.remove("liveBrowserContextId");
+            }
+            browser.pages.list().await?;
+            let supplied = browser
+                .pages
+                .get_info(page.page_id.clone())
+                .await
+                .ok_or_else(|| anyhow::anyhow!("page missing after omission"))?;
+            assert_eq!(supplied.browser_profile_id, None, "{tab_grouping:?}");
+            assert_eq!(supplied.live_browser_context_id, None, "{tab_grouping:?}");
+            assert_eq!(supplied.window_id, page.window_id, "{tab_grouping:?}");
+            let captured = effects::tab_groups::created_page(&call, page.page_id.0).await;
+            assert!(
+                captured.is_some(),
+                "{tab_grouping:?}: created-page capture refused omitted placement"
+            );
+            effects::tab_groups::run_tab_group_work(call.clone(), captured).await;
+            let group = browser
+                .pages
+                .get_info(page.page_id.clone())
+                .await
+                .and_then(|page| page.group_id);
+            let key = call
+                .identity
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+                .ownership_key
+                .clone();
+            let recorded = call.state.sessions.ownership().tab_group_ref(&key).await;
+            assert_eq!(
+                group.is_some(),
+                tab_grouping.is_automatic(),
+                "{tab_grouping:?}"
+            );
+            assert_eq!(
+                recorded.is_some(),
+                tab_grouping.is_automatic(),
+                "{tab_grouping:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// Explicit grouping still honours a named group, and naming one does not make it the
     /// session's default: the next unnamed page stays ungrouped.
     #[tokio::test]

@@ -125,10 +125,14 @@ fn handler<'a>(
         let args: TabsArgs = parse_args(raw)?;
         let result = match args.action {
             TabsAction::List => {
-                let pages = ctx.browser.list_pages().await?.pages;
+                let listing = ctx.browser.list_pages().await?;
+                let pages = listing.pages;
+                let hidden = listing.hidden;
                 let lines = pages.iter().map(format_page_line).collect::<Vec<_>>();
                 text_result(
-                    if lines.is_empty() {
+                    if lines.is_empty() && hidden > 0 {
+                        format!("(no pages in scope; {hidden} open outside scope)")
+                    } else if lines.is_empty() {
                         "(no open pages)".to_string()
                     } else {
                         lines.join("\n")
@@ -194,6 +198,17 @@ fn handler<'a>(
                     // leave it ungrouped.
                     response.text(format!(
                         "note: tab group {requested} is not open, so page {} was not added to it. List tab groups to find the id you meant.",
+                        page.page_id.0
+                    ));
+                } else if let Some(requested) = group.id.as_deref()
+                    && page.group_id.as_deref() != Some(requested)
+                {
+                    // The group asked for at open (explicit, or the inherited
+                    // session group) is open, but the page ended up elsewhere —
+                    // e.g. the inherited-group open fell back to ungrouped.
+                    // Say so rather than letting the agent assume the join held.
+                    response.text(format!(
+                        "note: page {} was not added to tab group {requested}.",
                         page.page_id.0
                     ));
                 }

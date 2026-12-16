@@ -65,9 +65,19 @@ pub(super) async fn tab_group_for_creation(
 /// Chromium removes a group with its last tab, and the session can still hold that
 /// group's id when its next page opens. The default group was only a preference, so
 /// the page opens ungrouped and the host's grouping effect gives the session a fresh
-/// group. A group the caller named keeps its error.
+/// group. A group the caller named keeps its error. The pair-swap refusal
+/// (`CdpUnsupported` for `Browser.addTabsToGroup`, raised while a just-created
+/// tab's listing admission settles) is the same preference failure for an
+/// inherited group, so it retries ungrouped too; an explicit group keeps it.
 pub(super) fn retry_ungrouped(group: &CreationGroup, error: &CoreError) -> bool {
-    group.inherited
-        && group.id.is_some()
-        && matches!(error, CoreError::Target(TargetError::GroupOutOfScope(_)))
+    if !group.inherited || group.id.is_none() {
+        return false;
+    }
+    match error {
+        CoreError::Target(TargetError::GroupOutOfScope(_)) => true,
+        CoreError::Target(TargetError::CdpUnsupported { method }) => {
+            method.as_str() == "Browser.addTabsToGroup"
+        }
+        _ => false,
+    }
 }

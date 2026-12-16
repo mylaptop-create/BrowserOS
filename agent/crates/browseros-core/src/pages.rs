@@ -89,6 +89,26 @@ impl PageInfo {
             && self.target_id == other.target_id
             && self.tab_id == other.tab_id
     }
+
+    /// [`Self::same_tab_incarnation`] plus placement compatibility: window,
+    /// profile and context must not *differ*. Placement absent on either
+    /// side is not a different placement — native replies for the same tab
+    /// (`Browser.createTab`, `Browser.getTabInfo`, a concurrent listing) can
+    /// omit these sidecars, and an omission must not read as the created tab
+    /// having been moved or rehomed. Present-but-different on both sides
+    /// still rejects, and a different target or tab still rejects.
+    pub(crate) fn placement_compatible(&self, other: &Self) -> bool {
+        self.same_tab_incarnation(other)
+            && (self.window_id.is_none()
+                || other.window_id.is_none()
+                || self.window_id == other.window_id)
+            && (self.browser_profile_id.is_none()
+                || other.browser_profile_id.is_none()
+                || self.browser_profile_id == other.browser_profile_id)
+            && (self.live_browser_context_id.is_none()
+                || other.live_browser_context_id.is_none()
+                || self.live_browser_context_id == other.live_browser_context_id)
+    }
 }
 
 /// Identity authority taken from the native create reply, before registration/readiness can
@@ -180,10 +200,15 @@ pub struct PageManager {
 /// Module-level on purpose: callers hold `Arc<PageManager>`, and an associated
 /// function cannot be reached through the Arc.
 pub(crate) fn incarnation_is_stale(err: &CoreError) -> bool {
-    let text = err.to_string().to_lowercase();
-    // Only the browser saying the target/session is *gone*. A dormancy timeout
-    // (`SessionGone`) is deliberately excluded: it means "never answered", which
+    // A timeout is never a browser refusal: it means "never answered", which
     // costs its full bounded budget already and must not be paid twice.
+    // Synthesized setup timeouts are `Timeout` for exactly this reason (see
+    // the enable loop in `attach_with_epoch`), while a real refusal arrives
+    // as `SessionGone`/`Protocol` carrying the browser's own words.
+    if matches!(err, CoreError::Cdp(browseros_cdp::CdpError::Timeout { .. })) {
+        return false;
+    }
+    let text = err.to_string().to_lowercase();
     text.contains("no target with given id")
         || text.contains("no session with given id")
         || text.contains("target not found")
@@ -660,9 +685,17 @@ impl PageManager {
             .ok()
             .and_then(|state| state.pages.get(page).cloned())
             .is_some_and(|page| {
-                page.browser_profile_id.as_ref() == Some(&scope.profile.browser_profile_id)
-                    && scope.context_id.is_some()
-                    && page.live_browser_context_id == scope.context_id
+                // Absent placement on either side passes; present-and-different
+                // fails (same rule as CapturedScope::page_matches).
+                page.browser_profile_id
+                    .as_ref()
+                    .is_none_or(|profile| profile == &scope.profile.browser_profile_id)
+                    && page.live_browser_context_id.as_ref().is_none_or(|context| {
+                        scope
+                            .context_id
+                            .as_ref()
+                            .is_none_or(|scope_context| scope_context == context)
+                    })
                     && page.window_id.is_some_and(|id| windows.contains(&id))
             })
     }
@@ -833,10 +866,14 @@ impl PageManager {
         // The refresh is debounced on the listing counter, so concurrent
         // siblings that fail together share one listing (not the v5c thrash).
         // Only those two exact failures pay for it: a dormancy timeout
-        // (`SessionGone`) keeps its single bounded attempt, and a genuine
+        // (`Timeout`) keeps its single bounded attempt, and a genuine
         // protocol error is returned unchanged.
         let listing_before = self.listings.load(Ordering::SeqCst);
         let target_id = info.target_id.clone();
+        // The session this attempt is about to prove dead, captured by value
+        // so the recovery below drops exactly it — keyed on the *dead*
+        // target, and only while that same session is still the cached one.
+        let dead_session = self.state.lock().await.sessions.get(&target_id).cloned();
         let session_id = match self.attach(target_id.clone(), page_id.clone()).await {
             Ok(session_id) => session_id,
             Err(err) => {
@@ -859,7 +896,13 @@ impl PageManager {
                 if fresh.target_id == target_id {
                     return Err(err);
                 }
-                self.drop_cached_session(&fresh).await;
+                // Keyed on the dead session's target and value-conditional:
+                // the fresh target's cached session (possibly healthy) is
+                // left for the attach below to reuse or probe, and a
+                // replacement re-attached under the dead target meanwhile
+                // is never evicted by this late drop.
+                self.drop_cached_session_if(&target_id, dead_session.as_ref())
+                    .await;
                 let session_id = self
                     .attach(fresh.target_id.clone(), page_id.clone())
                     .await?;
@@ -895,10 +938,30 @@ impl PageManager {
     /// pair dies with `no session with given id`. Dropping the cache makes the
     /// load behave exactly like a follow-up navigate on an already-created tab
     /// (which always works). Creation-local only; called right before the
-    /// bound creation's own load, never for adopted user tabs.
+    /// bound creation's own load, never for adopted user tabs. This forced
+    /// form is the committed-retry caller's (it passes the *live* target and
+    /// wants a fresh attach there regardless); stale-recovery drops go
+    /// through [`Self::drop_cached_session_if`] instead.
     pub(crate) async fn drop_cached_session(&self, info: &PageInfo) {
         let mut state = self.state.lock().await;
         state.sessions.remove(&info.target_id);
+    }
+
+    /// Forget the cached session for `target_id` only while it is still
+    /// exactly `dead`. Capturing the dead session by value before the failed
+    /// attach makes the drop keyed on the dead session's target and
+    /// conditional on its identity: a replacement session attached under
+    /// the same target in the meantime — or a healthy session cached under
+    /// a fresh target — is never evicted by a late stale-recovery drop.
+    pub(crate) async fn drop_cached_session_if(
+        &self,
+        target_id: &TargetId,
+        dead: Option<&SessionId>,
+    ) {
+        let mut state = self.state.lock().await;
+        if state.sessions.get(target_id) == dead {
+            state.sessions.remove(target_id);
+        }
     }
     pub async fn get_active(&self) -> Result<Option<PageInfo>, CoreError> {
         self.ensure_connected().await?;
@@ -1477,22 +1540,35 @@ impl PageManager {
             // That is why reads failed at ~1 ms and no attach-level retry ever ran.
             // Validate the cached session with one cheap, side-effect-free probe
             // and drop it when dead, so the fresh attach below runs instead.
-            // Agent-created pages only: an adopted user tab keeps the strict path.
-            let alive = if owned {
+            //
+            // Only agent-created pages are probed. Adopted/listed pages keep the
+            // zero-send fast path (pinned by the viewport no-send contract and by
+            // scripted-fixture call counts): their dead cached sessions recover via
+            // the refusal path instead — a completed stale refusal is typed
+            // SessionGone (case-insensitive), evicted (incl. the drop guard), and
+            // navigation/observer retry re-acquires fresh. Probing adopted pages
+            // here would send on every cached attach, breaking those contracts.
+            // Trichotomy for probed pages, so a slow session is never false-dropped:
+            // answered -> return cached; refused as gone (`incarnation_is_stale`)
+            // -> value-conditional drop and fall through to a fresh attach;
+            // timeout or any other error -> return cached unchanged.
+            let dead = if owned {
                 let probe = ProtocolSession::for_session(self.cdp.clone(), cached.clone())
                     .with_epoch_guard(guard.clone());
-                matches!(
-                    tokio::time::timeout(
-                        timeouts::SESSION_SETUP_TIMEOUT,
-                        probe.send::<_, Value>("Page.getFrameTree", json!({})),
-                    )
-                    .await,
-                    Ok(Ok(_))
+                match tokio::time::timeout(
+                    timeouts::SESSION_SETUP_TIMEOUT,
+                    probe.send::<_, Value>("Page.getFrameTree", json!({})),
                 )
+                .await
+                {
+                    Ok(Ok(_)) => false,
+                    Ok(Err(err)) => incarnation_is_stale(&err),
+                    Err(_) => false,
+                }
             } else {
-                true
+                false
             };
-            if alive {
+            if !dead {
                 // The background tab registry can attach between native creation and our create
                 // receipt. Once the receipt claims this tab, upgrade that cached session too.
                 if owned && let Some(transfers) = &self.file_transfers {
@@ -1566,9 +1642,13 @@ impl PageManager {
                 .with_epoch_guard(guard.clone());
             // D7: bound the setup enables well under the 60 s CDP request
             // timeout. An unanswered enable is a dormant/dead renderer (see
-            // the activation note above); surface it as `SessionGone` so the
-            // retry above (and a navigation's own retry) re-attach instead of
-            // the whole open hanging to the caller's budget.
+            // the activation note above); surface it as a `Timeout`, never
+            // `SessionGone`: the retry loop above re-attaches on any enable
+            // failure, but `SessionGone`'s text also matches
+            // `incarnation_is_stale`, which made the admitted acquisition
+            // loop retry this already-paid budget 4x (and navigation treat a
+            // timeout as a refusal). Only a real browser refusal — which
+            // arrives as `SessionGone` from the protocol — may retry there.
             let mut enabled = true;
             for method in ["Page.enable", "DOM.enable"] {
                 match tokio::time::timeout(
@@ -1584,7 +1664,9 @@ impl PageManager {
                         break;
                     }
                     Err(_) => {
-                        last_err = Some(CoreError::Cdp(browseros_cdp::CdpError::SessionGone));
+                        last_err = Some(CoreError::Cdp(browseros_cdp::CdpError::Timeout {
+                            method: method.to_string(),
+                        }));
                         enabled = false;
                         break;
                     }
@@ -1598,9 +1680,13 @@ impl PageManager {
         let (session_id, session) = match ready {
             Some(pair) => pair,
             None => {
-                return Err(
-                    last_err.unwrap_or(CoreError::Cdp(browseros_cdp::CdpError::SessionGone))
-                );
+                // As above: an attach that produced no recorded error is a
+                // setup timeout for classifier purposes, not a refusal.
+                return Err(last_err.unwrap_or_else(|| {
+                    CoreError::Cdp(browseros_cdp::CdpError::Timeout {
+                        method: "Page.enable".to_string(),
+                    })
+                }));
             }
         };
         // No `Runtime.enable`: with it on, every console call the page makes serializes its
@@ -1794,15 +1880,12 @@ fn page_info_from_tab(page_id: PageId, tab: NativeTab, prior_window: Option<Wind
         is_loading: tab.is_loading,
         load_progress: tab.load_progress,
         is_pinned: tab.is_pinned,
-        window_id: tab.window_id.map(WindowId).or_else(|| {
-            // Older unbound binaries omit ownership. New metadata must never borrow stale
-            // placement: a bound page needs an actual owning window from this native reply.
-            if meta.browser_profile_id.is_none() && meta.live_browser_context_id.is_none() {
-                prior_window
-            } else {
-                None
-            }
-        }),
+        // A reply that omits `windowId` keeps the prior entry's window:
+        // callers pass `prior_window` only for target/tab-matched entries
+        // (a listing hit or collapse, a refresh of a known entry, a creation
+        // readback), never for a newly seen tab. A present windowId always
+        // wins, so a real move reported by the native is never masked.
+        window_id: tab.window_id.map(WindowId).or(prior_window),
         index: tab.index,
         group_id: tab.group_id,
         browser_profile_id: meta.browser_profile_id,
@@ -2480,8 +2563,9 @@ mod tests {
         let listed = manager.list().await?;
         assert_eq!(listed.len(), 1);
         assert_eq!(
-            listed[0].window_id, None,
-            "fixture: the listing reports this tab's placement incompletely"
+            listed[0].window_id,
+            Some(crate::WindowId(3)),
+            "fixture: the listing omits windowId, so the matched entry's window is preserved"
         );
         assert_eq!(listed[0].target_id.0, "target-7");
 

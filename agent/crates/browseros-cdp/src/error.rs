@@ -26,8 +26,12 @@ pub enum CdpError {
 impl CdpError {
     #[must_use]
     pub fn from_protocol(code: i64, message: String) -> Self {
-        if message.contains("No session with given id")
-            || message.contains("Session with given id not found")
+        // Chromium's casing is not stable across builds (`No session…`,
+        // `NO SESSION…`), so match on the lowered message: a refusal that
+        // slips through as `Protocol` never triggers session eviction.
+        let lowered = message.to_lowercase();
+        if lowered.contains("no session with given id")
+            || lowered.contains("session with given id not found")
         {
             Self::SessionGone
         } else {

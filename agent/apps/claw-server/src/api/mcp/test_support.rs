@@ -132,6 +132,10 @@ pub(crate) struct ProfileConnection {
     pub profiles: std::sync::Mutex<Vec<Value>>,
     pub windows: std::sync::Mutex<Vec<Value>>,
     pub tabs: std::sync::Mutex<Vec<Value>>,
+    /// Internal tab->window assignment, recorded at creation. A reply may omit
+    /// `windowId` while the browser still knows the tab's window; group creation
+    /// derives the window from here when the reply sidecar is absent.
+    pub tab_windows: std::sync::Mutex<std::collections::HashMap<i64, i64>>,
     pub groups: std::sync::Mutex<Vec<Value>>,
     pub calls: std::sync::Mutex<Vec<(String, Value)>>,
     // Epoch selection and recorded publication share this lock with reconnect.
@@ -176,6 +180,11 @@ impl ProfileConnection {
                 Self::tab(102, 2, "ops"),
                 Self::tab(103, 3, "eng"),
             ]),
+            tab_windows: std::sync::Mutex::new(
+                [(101, 1), (102, 2), (103, 3)]
+                    .into_iter()
+                    .collect::<std::collections::HashMap<_, _>>(),
+            ),
             groups: std::sync::Mutex::new(Vec::new()),
             calls: std::sync::Mutex::new(Vec::new()),
             dispatch_epoch: std::sync::Mutex::new(1),
@@ -322,6 +331,10 @@ impl ProfileConnection {
                     let id = 101 + i64::try_from(tabs.len()).map_err(|_| error("too many tabs"))?;
                     let mut tab = Self::tab(id, window_id, profile);
                     tab["url"] = params["url"].clone();
+                    self.tab_windows
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(id, window_id);
                     tabs.push(tab.clone());
                     Ok(json!({"tab":tab}))
                 }
@@ -337,6 +350,28 @@ impl ProfileConnection {
                         .iter()
                         .find(|tab| tab_ids.contains(&tab["tabId"]))
                         .and_then(|tab| tab["windowId"].as_i64())
+                        // A reply may omit windowId while the browser still knows
+                        // the tab's window internally (placement-absent listings):
+                        // fall back to the creation-time assignment, then windows[0].
+                        .or_else(|| {
+                            let found = tabs.iter().find(|tab| tab_ids.contains(&tab["tabId"]));
+                            let known = found.and_then(|tab| {
+                                self.tab_windows
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&tab["tabId"].as_i64()?)
+                                    .copied()
+                            });
+                            known.or_else(|| {
+                                found.and_then(|_| {
+                                    self.windows
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .first()
+                                        .and_then(|window| window["windowId"].as_i64())
+                                })
+                            })
+                        })
                         .ok_or_else(|| error("tab missing"))?;
                     let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
                     let destination = if method == "Browser.createTabGroup" {

@@ -159,6 +159,9 @@ struct ServiceLifecycle {
     /// gives the agent something to report; refusing it forever wedges the connection until
     /// the client reconnects, which is not a recovery path any agent knows to take.
     stop_reported: bool,
+    /// Summary declared while the legacy session was still ephemeral, flushed
+    /// onto its task row when a real tool call promotes the session.
+    pending_task_summary: Option<String>,
 }
 
 #[derive(Clone)]
@@ -436,6 +439,14 @@ impl ClawMcpService {
                     properties,
                 );
             }
+        }
+        // While ephemeral there is no task row for the summary write below to
+        // land on, so keep the declared summary pending for promotion to flush.
+        if let Some(clean) = scrubbed_summary.as_deref()
+            && !clean.is_empty()
+            && started.session.is_ephemeral()
+        {
+            self.lifecycle.lock().await.pending_task_summary = Some(clean.to_string());
         }
         if let Some(clean) = scrubbed_summary.as_deref()
             && !clean.is_empty()
@@ -940,9 +951,26 @@ impl ClawMcpService {
 
     /// Legacy and stdio path. Caches the session id and start flag in
     /// `self.lifecycle`, which the transport-close `Drop` uses to reap the session.
+    ///
+    /// Direct callers already represent started legacy work, so they keep the
+    /// historical open-a-task intent; `initialize`/`on_initialized` and tool
+    /// calls pass their explicit intent to `ensure_session_started_with_intent`.
     async fn ensure_session_started(
         &self,
         session_id: SessionId,
+    ) -> Result<StartedSession, McpError> {
+        self.ensure_session_started_with_intent(session_id, HandlelessStart::OpenTask)
+            .await
+    }
+
+    /// A legacy session is minted ephemeral and only promoted to a persisted
+    /// task when an open-task tool call arrives; ephemeral tools keep it
+    /// ephemeral. `lifecycle.session_id` is set either way, so `Drop` still
+    /// removes the session when the transport closes.
+    async fn ensure_session_started_with_intent(
+        &self,
+        session_id: SessionId,
+        start: HandlelessStart,
     ) -> Result<StartedSession, McpError> {
         let mut lifecycle = self.lifecycle.lock().await;
         if lifecycle.session_id.is_none() {
@@ -962,6 +990,9 @@ impl ClawMcpService {
             if let Some(session) = self.state.sessions.lookup(&session_id).await
                 && !self.state.targets.is_stopped(&session_id).await
             {
+                self.promote_reused_session(&session, start).await?;
+                self.flush_pending_task_summary(&mut lifecycle.pending_task_summary, &session)
+                    .await;
                 return Ok(started_session_from(session, &client));
             }
             let stopped = self.state.targets.is_stopped(&session_id).await
@@ -974,8 +1005,14 @@ impl ClawMcpService {
                     .succeed_retired_session(
                         &session_id,
                         SessionClient::resolve(Some(client), None),
+                        start,
                     )
                     .await?;
+                self.flush_pending_task_summary(
+                    &mut lifecycle.pending_task_summary,
+                    &started.session,
+                )
+                .await;
                 lifecycle.session_id = Some(replacement);
                 return Ok(started);
             }
@@ -996,9 +1033,13 @@ impl ClawMcpService {
             }
             // A new session rather than the old id revived, so the work the user stopped
             // stays stopped and closed in the audit instead of gaining a second life.
-            let (started, replacement) = self
-                .mint_session(SessionClient::resolve(Some(client), None))
-                .await?;
+            let client = SessionClient::resolve(Some(client), None);
+            let (started, replacement) = match start {
+                HandlelessStart::Ephemeral => self.mint_ephemeral_session(client).await?,
+                HandlelessStart::OpenTask => self.mint_session(client).await?,
+            };
+            self.flush_pending_task_summary(&mut lifecycle.pending_task_summary, &started.session)
+                .await;
             lifecycle.session_id = Some(replacement);
             lifecycle.stop_reported = false;
             return Ok(started);
@@ -1013,10 +1054,41 @@ impl ClawMcpService {
         }
 
         let started = self
-            .start_session_in_store(session_id, SessionClient::resolve(Some(client), None), true)
+            .start_session_in_store(
+                session_id,
+                SessionClient::resolve(Some(client), None),
+                matches!(start, HandlelessStart::OpenTask),
+            )
             .await?;
+        self.promote_reused_session(&started.session, start).await?;
+        self.flush_pending_task_summary(&mut lifecycle.pending_task_summary, &started.session)
+            .await;
         lifecycle.started = true;
         Ok(started)
+    }
+
+    /// Flushes a summary declared by `name_session` while this legacy session
+    /// was still ephemeral. Its task row did not exist then, so the write at
+    /// declare time reached only the search index; once promotion creates the
+    /// row, this stores the summary on it. A still-ephemeral session keeps it
+    /// pending, and a failed write keeps it for the next call.
+    async fn flush_pending_task_summary(&self, pending: &mut Option<String>, session: &Session) {
+        let Some(summary) = pending.take() else {
+            return;
+        };
+        if session.is_ephemeral() {
+            *pending = Some(summary);
+            return;
+        }
+        if let Err(error) = self
+            .state
+            .audit_log
+            .set_task_summary(session.id().as_str(), &summary)
+            .await
+        {
+            warn!(error = %error, "failed to flush declared task summary on promotion");
+            *pending = Some(summary);
+        }
     }
 
     /// Modern stateless path. Reuses a live server-minted handle or resolves its
@@ -1157,7 +1229,7 @@ impl ClawMcpService {
         // the common one and used to be the worst: live maps are in memory, so a restart
         // removes every handle its agents are holding from those maps, and an agent that
         // keeps presenting one gets a new session, and a new tab, on every call.
-        self.succeed_retired_session(&handle, client).await
+        self.succeed_retired_session(&handle, client, start).await
     }
 
     /// Resolves a handle that does not name a live session to one substitute, shared by
@@ -1174,12 +1246,14 @@ impl ClawMcpService {
         &self,
         retired: &SessionId,
         client: SessionClient,
+        start: HandlelessStart,
     ) -> Result<(StartedSession, SessionId), McpError> {
         // Settled already: take the successor without minting one to throw away. The race
         // happens at most once per dead handle; every resend after it lands here.
         if let Some(existing) = self.state.sessions.replacement_of(retired).await
             && let Some(session) = self.state.sessions.lookup(&existing).await
         {
+            self.promote_reused_session(&session, start).await?;
             self.continue_task(retired, &session).await?;
             let agent_label = session.agent().label().to_string();
             return Ok((
@@ -1190,7 +1264,10 @@ impl ClawMcpService {
                 existing,
             ));
         }
-        let (mine, mine_handle) = self.mint_session(client).await?;
+        let (mine, mine_handle) = match start {
+            HandlelessStart::Ephemeral => self.mint_ephemeral_session(client).await?,
+            HandlelessStart::OpenTask => self.mint_session(client).await?,
+        };
         let winner = self
             .state
             .sessions
@@ -1215,6 +1292,7 @@ impl ClawMcpService {
         {
             warn!(error = %error, "discarding a superseded replacement session failed");
         }
+        self.promote_reused_session(&session, start).await?;
         let agent_label = session.agent().label().to_string();
         self.continue_task(retired, &session).await?;
         Ok((
@@ -1280,6 +1358,8 @@ impl ClawMcpService {
     /// Randomness is the only injected boundary. A live-map check alone cannot reserve
     /// a short id across async minting or restart, so durable reservation precedes both
     /// the audit start and publication. A failed/cancelled mint leaves its id reserved.
+    /// Ephemeral mints skip the reservation: they are never recorded as a task
+    /// unless a later open-task call promotes the session.
     async fn mint_session_from(
         &self,
         client: SessionClient,
@@ -1293,17 +1373,18 @@ impl ClawMcpService {
             {
                 continue;
             }
-            if !self
-                .state
-                .targets
-                .reserve_handle(&handle)
-                .await
-                .map_err(|error| {
-                    McpError::internal_error(
-                        format!("mcp session reservation failed: {error}"),
-                        None,
-                    )
-                })?
+            if persist
+                && !self
+                    .state
+                    .targets
+                    .reserve_handle(&handle)
+                    .await
+                    .map_err(|error| {
+                        McpError::internal_error(
+                            format!("mcp session reservation failed: {error}"),
+                            None,
+                        )
+                    })?
             {
                 continue;
             }
@@ -1321,11 +1402,13 @@ impl ClawMcpService {
     async fn learn_session_from_request(
         &self,
         context: &RequestContext<RoleServer>,
+        start: HandlelessStart,
     ) -> Result<StartedSession, McpError> {
         let transport = session_id_from_extensions(&context.extensions);
         self.remember_transport(transport.as_ref()).await;
         let session_id = transport.unwrap_or_else(|| self.fallback_session_id.clone());
-        self.ensure_session_started(session_id).await
+        self.ensure_session_started_with_intent(session_id, start)
+            .await
     }
 
     async fn remember_transport(&self, transport: Option<&SessionId>) {
@@ -1355,7 +1438,10 @@ impl ClawMcpService {
             return;
         };
         self.remember_transport(Some(&session_id)).await;
-        if let Err(error) = self.ensure_session_started(session_id).await {
+        if let Err(error) = self
+            .ensure_session_started_with_intent(session_id, HandlelessStart::Ephemeral)
+            .await
+        {
             warn!(error = %error, "mcp session start failed");
         }
     }
@@ -1492,7 +1578,9 @@ impl ServerHandler for ClawMcpService {
         let Some(session_id) = session_id_from_extensions(&context.extensions) else {
             return Ok(info);
         };
-        let _ = self.ensure_session_started(session_id).await?;
+        let _ = self
+            .ensure_session_started_with_intent(session_id, HandlelessStart::Ephemeral)
+            .await?;
         Ok(info)
     }
 
@@ -1700,7 +1788,14 @@ impl ServerHandler for ClawMcpService {
                 .await?;
             (started, Some(handle))
         } else {
-            (self.learn_session_from_request(&context).await?, None)
+            (
+                self.learn_session_from_request(
+                    &context,
+                    handleless_start_for(&request.name, &raw_args),
+                )
+                .await?,
+                None,
+            )
         };
         if let Some(group) = raw_args
             .get("groupId")
@@ -5378,6 +5473,200 @@ mod tests {
         assert!(
             !listed.contains(&probe.session.id().as_str()),
             "a read-only tabs probe must not surface as a task"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_legacy_initialize_and_name_session_open_no_task_until_real_work_promotes_it()
+    -> anyhow::Result<()> {
+        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+        let service = ClawMcpService::new(call.state.clone());
+        let state = call.state.clone();
+        let transport = SessionId::new("legacy-lazy-transport");
+
+        // initialize mints the legacy session ephemerally: nothing is a task yet.
+        let initialized = service
+            .ensure_session_started_with_intent(transport.clone(), HandlelessStart::Ephemeral)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert!(initialized.session.is_ephemeral());
+        assert_eq!(initialized.session.id(), &transport);
+
+        // name_session only annotates that ephemeral session.
+        let name_args = json!({
+            "name": "invoice processing",
+            "summary": "Reconciled quarterly invoices",
+        });
+        let named = service
+            .ensure_session_started_with_intent(
+                transport.clone(),
+                handleless_start_for(NAME_SESSION_TOOL_NAME, &name_args),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert!(named.session.is_ephemeral());
+        let renamed = service.call_name_session(&named, &name_args).await;
+        assert!(
+            text_of(&renamed).contains("renamed to"),
+            "name_session failed: {}",
+            text_of(&renamed)
+        );
+        state.audit_worker.flush_session(transport.as_str()).await?;
+
+        let tasks = state
+            .audit_log
+            .list_tasks(crate::db::audit_log::ListTasksQuery::default())
+            .await?;
+        assert!(
+            !tasks
+                .tasks
+                .iter()
+                .any(|task| task.session_id == transport.as_str()),
+            "a lone legacy initialize + name_session must not open a task"
+        );
+
+        // The first real tool call on the same connection promotes the same session.
+        let promoted = service
+            .ensure_session_started_with_intent(
+                transport.clone(),
+                handleless_start_for("navigate", &json!({})),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(promoted.session.id(), &transport);
+        assert!(
+            !promoted.session.is_ephemeral(),
+            "real work promotes the legacy session"
+        );
+        record_probe(&state, &promoted.session, "navigate").await?;
+
+        let tasks = state
+            .audit_log
+            .list_tasks(crate::db::audit_log::ListTasksQuery::default())
+            .await?;
+        assert_eq!(
+            tasks
+                .tasks
+                .iter()
+                .filter(|task| task.session_id == transport.as_str())
+                .count(),
+            1,
+            "promotion must leave exactly one task"
+        );
+        let summary = state
+            .audit_log
+            .get_task_summary(transport.as_str())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("promoted task missing"))?;
+        assert_eq!(
+            summary.task_summary.as_deref(),
+            Some("Reconciled quarterly invoices"),
+            "the declared summary flushes on promotion"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dead_handle_probe_mints_an_ephemeral_successor_until_real_work_promotes_it()
+    -> anyhow::Result<()> {
+        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+        let service = ClawMcpService::new(call.state.clone());
+        let state = call.state.clone();
+
+        let (opener, handle) = service
+            .resolve_modern_session_with_intent(
+                None,
+                None,
+                Some(claude_client()),
+                HandlelessStart::OpenTask,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        record_probe(&state, &opener.session, NAME_SESSION_TOOL_NAME).await?;
+        call.state
+            .sessions
+            .remove(&handle, "closed", Some("idle timeout"))
+            .await?;
+
+        // A pure-utility probe on the dead handle adopts an ephemeral successor.
+        let (probe, successor) = service
+            .resolve_modern_session_with_intent(
+                Some(handle.clone()),
+                None,
+                Some(claude_client()),
+                HandlelessStart::Ephemeral,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert!(probe.session.is_ephemeral());
+        assert_ne!(successor, handle);
+        record_probe(&state, &probe.session, "tabs").await?;
+
+        let tasks = state
+            .audit_log
+            .list_tasks(crate::db::audit_log::ListTasksQuery::default())
+            .await?;
+        assert!(
+            tasks
+                .tasks
+                .iter()
+                .any(|task| task.session_id == handle.as_str()),
+            "the original opener still lands its task"
+        );
+        assert!(
+            !tasks
+                .tasks
+                .iter()
+                .any(|task| task.session_id == successor.as_str()),
+            "a probe on a dead handle must not open a task for its successor"
+        );
+
+        // Real work resending the dead handle promotes that same successor.
+        let (promoted, _) = service
+            .resolve_modern_session_with_intent(
+                Some(handle.clone()),
+                None,
+                Some(claude_client()),
+                HandlelessStart::OpenTask,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(promoted.session.id(), probe.session.id());
+        assert!(!promoted.session.is_ephemeral());
+        record_probe(&state, &promoted.session, "navigate").await?;
+
+        let tasks = state
+            .audit_log
+            .list_tasks(crate::db::audit_log::ListTasksQuery::default())
+            .await?;
+        assert_eq!(
+            tasks
+                .tasks
+                .iter()
+                .filter(|task| task.session_id == successor.as_str())
+                .count(),
+            1,
+            "promoting the successor must leave exactly one task for it"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ephemeral_minting_does_not_reserve_the_handle() -> anyhow::Result<()> {
+        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+        let service = ClawMcpService::new(call.state.clone());
+
+        let (started, handle) = service
+            .mint_session_from(SessionClient::resolve(None, None), false, || {
+                SessionId::new("0000000e")
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert!(started.session.is_ephemeral());
+        assert!(
+            call.state.targets.reserve_handle(&handle).await?,
+            "an ephemeral mint must not durably reserve its handle"
         );
         Ok(())
     }

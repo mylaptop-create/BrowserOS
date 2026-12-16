@@ -1933,8 +1933,7 @@ fn profiled_session(session_id: &str, name: &str) -> Arc<Session> {
 }
 
 #[tokio::test]
-async fn live_projection_hides_handshakes_and_keeps_dispatch_backed_zero_tab_sessions()
--> anyhow::Result<()> {
+async fn live_projection_hides_handshakes_and_pageless_dispatch_sessions() -> anyhow::Result<()> {
     let app = test_app().await?;
     let fixture = seed_live_fixture(&app).await?;
 
@@ -1953,18 +1952,12 @@ async fn live_projection_hides_handshakes_and_keeps_dispatch_backed_zero_tab_ses
     let items = snapshot["items"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("live items missing"))?;
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 1);
     let primary = items
         .iter()
         .find(|item| item["sessionId"] == fixture.primary.id().as_str())
         .ok_or_else(|| anyhow::anyhow!("primary live session missing"))?;
-    let second = items
-        .iter()
-        .find(|item| item["sessionId"] == fixture.second.id().as_str())
-        .ok_or_else(|| anyhow::anyhow!("same-profile live session missing"))?;
     assert_eq!(primary["profileId"], "profile-shared");
-    assert_eq!(second["profileId"], primary["profileId"]);
-    assert_ne!(second["sessionId"], primary["sessionId"]);
     assert_eq!(primary["harness"], "Codex");
     assert_eq!(primary["color"], "#DB2777");
     assert_eq!(primary["live"]["state"], "active");
@@ -1978,9 +1971,10 @@ async fn live_projection_hides_handshakes_and_keeps_dispatch_backed_zero_tab_ses
             .get("lastActivityAt")
             .is_none()
     );
-    assert_eq!(
-        second["live"],
-        json!({ "state": "idle", "browserTabs": [] })
+    assert!(
+        items
+            .iter()
+            .all(|item| item["sessionId"] != fixture.second.id().as_str())
     );
     assert!(
         items
@@ -1998,7 +1992,7 @@ async fn live_projection_hides_handshakes_and_keeps_dispatch_backed_zero_tab_ses
     )
     .await?;
     let filtered = json_body(&bytes)?;
-    assert_eq!(filtered["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(filtered["items"].as_array().map(Vec::len), Some(1));
     assert!(
         filtered["items"]
             .as_array()
@@ -2065,18 +2059,10 @@ async fn open_claims_reconcile_closed_and_reassigned_browser_tabs() -> anyhow::R
     )
     .await?;
     let second = json_body(&bytes)?;
-    let items = second["items"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("live items missing"))?;
-    let primary = items
-        .iter()
-        .find(|item| item["sessionId"] == fixture.primary.id().as_str())
-        .ok_or_else(|| anyhow::anyhow!("primary session missing"))?;
-    let reassigned = items
-        .iter()
-        .find(|item| item["sessionId"] == fixture.second.id().as_str())
-        .ok_or_else(|| anyhow::anyhow!("new owner missing"))?;
-    assert_eq!(primary["live"]["browserTabs"], json!([]));
+    // The primary lost both tabs (102 closed, 101 reassigned), so the
+    // pageless filter drops it from the live list entirely.
+    assert!(session_item(&second, fixture.primary.id().as_str()).is_err());
+    let reassigned = session_item(&second, fixture.second.id().as_str())?;
     assert_eq!(reassigned["live"]["browserTabs"][0]["browserTabId"], 101);
     assert_eq!(reassigned["live"]["browserTabs"][0]["toolCount"], 0);
     Ok(())
@@ -2414,12 +2400,13 @@ async fn browser_failure_hides_tabs_without_erasing_activity() -> anyhow::Result
     .await?;
     assert_eq!(status, StatusCode::OK);
     let unavailable = json_body(&bytes)?;
-    assert_eq!(unavailable["items"].as_array().map(Vec::len), Some(2));
-    assert!(unavailable["items"].as_array().is_some_and(|items| {
-        items
-            .iter()
-            .all(|item| item["live"]["state"] == "idle" && item["live"]["browserTabs"] == json!([]))
-    }));
+    // Only the ownership-backed primary survives a failed snapshot; the
+    // pageless dispatch-backed second session is dropped.
+    assert_eq!(unavailable["items"].as_array().map(Vec::len), Some(1));
+    let primary = session_item(&unavailable, fixture.primary.id().as_str())?;
+    assert_eq!(primary["live"]["state"], "idle");
+    assert_eq!(primary["live"]["browserTabs"], json!([]));
+    assert!(session_item(&unavailable, fixture.second.id().as_str()).is_err());
 
     let (status, _, bytes) = request(
         &app.router,
@@ -2469,14 +2456,18 @@ async fn live_projection_revalidates_transfer_after_reconciliation() -> anyhow::
     let (status, _, bytes) = list.await??;
     assert_eq!(status, StatusCode::OK);
     let body = json_body(&bytes)?;
+    // Tab 101 is attributed to neither session. A session left pageless by
+    // the race (the second) is absent from the live list under the filter.
     for session in [&fixture.primary, &fixture.second] {
-        let item = session_item(&body, session.id().as_str())?;
-        assert!(
-            item["live"]["browserTabs"]
-                .as_array()
-                .is_some_and(|tabs| tabs.iter().all(|tab| tab["browserTabId"] != 101))
-        );
+        if let Ok(item) = session_item(&body, session.id().as_str()) {
+            assert!(
+                item["live"]["browserTabs"]
+                    .as_array()
+                    .is_some_and(|tabs| tabs.iter().all(|tab| tab["browserTabId"] != 101))
+            );
+        }
     }
+    assert!(session_item(&body, fixture.second.id().as_str()).is_err());
     Ok(())
 }
 

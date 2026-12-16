@@ -303,3 +303,132 @@ async fn tests_that_upload_node_admits_the_page_before_it_checks_local_paths() -
     );
     Ok(())
 }
+
+#[test]
+fn tests_that_frame_tree_ownership_finds_nested_frames_and_rejects_foreign_ones() {
+    let tree = json!({
+        "frame": {"id": "main"},
+        "childFrames": [
+            {"frame": {"id": "child"}, "childFrames": [{"frame": {"id": "grandchild"}}]},
+            {"frame": {"id": "sibling"}},
+        ],
+    });
+    assert!(frame_tree_owns(&tree, "main"), "the root frame owns itself");
+    assert!(
+        frame_tree_owns(&tree, "grandchild"),
+        "deep local frames are found"
+    );
+    assert!(
+        !frame_tree_owns(&tree, "foreign"),
+        "another page's frame is not found"
+    );
+    assert!(
+        !frame_tree_owns(&json!({}), "main"),
+        "a reply without a frame tree owns nothing, rather than claiming the frame"
+    );
+}
+
+#[test]
+fn tests_that_document_ownership_requires_an_embedding_element_for_the_frame() {
+    let document = json!({
+        "nodeName": "HTML",
+        "children": [{
+            "nodeName": "BODY",
+            "children": [
+                {"nodeName": "DIV", "frameId": "not-an-embed"},
+                {"nodeName": "IFRAME", "frameId": "remote-child"},
+            ],
+            "shadowRoots": [{"nodeName": "IFRAME", "frameId": "shadow-child"}],
+        }],
+    });
+    assert!(document_owns_frame(&document, "remote-child"));
+    assert!(document_owns_frame(&document, "shadow-child"));
+    assert!(
+        !document_owns_frame(&document, "not-an-embed"),
+        "a frameId on a non-embedding element is not ownership"
+    );
+    assert!(!document_owns_frame(&document, "foreign"));
+    let nested = json!({
+        "nodeName": "HTML",
+        "contentDocument": {
+            "nodeName": "IFRAME",
+            "frameId": "inner",
+            "contentDocument": {"nodeName": "IFRAME", "frameId": "deepest"},
+        },
+    });
+    assert!(
+        document_owns_frame(&nested, "deepest"),
+        "embedded documents are walked through contentDocument"
+    );
+}
+
+#[test]
+fn tests_that_a_closed_targeted_stream_is_detected_before_the_click() {
+    let (sender, mut receiver) = mpsc::unbounded_channel::<i32>();
+    assert!(
+        !targeted_closed(&mut receiver),
+        "an open, empty stream is alive"
+    );
+    sender.send(7).expect("the receiver is held");
+    assert!(
+        !targeted_closed(&mut receiver),
+        "a buffered event means a live stream"
+    );
+    drop(sender);
+    assert!(
+        targeted_closed(&mut receiver),
+        "a disconnected, drained stream would never deliver a download event"
+    );
+}
+
+#[tokio::test]
+async fn tests_that_download_events_subscribes_both_download_methods_targeted() -> TestResult {
+    let (native, view, _, _) = fixture().await?;
+    let (mut begins, mut progresses) = view.download_events();
+
+    let begin = CdpEvent {
+        method: "Browser.downloadWillBegin".to_owned(),
+        params: json!({"guid": "g-1", "frameId": "main"}),
+        session_id: None,
+    };
+    assert!(
+        native.targeted.deliver(begin).is_none(),
+        "a live targeted subscriber takes the event off the broadcast entirely"
+    );
+    let received = begins.try_recv()?;
+    assert_eq!(received.method, "Browser.downloadWillBegin");
+    assert_eq!(received.params["guid"], "g-1");
+    assert!(
+        progresses.try_recv().is_err(),
+        "begins never leak to progresses"
+    );
+
+    let progress = CdpEvent {
+        method: "Browser.downloadProgress".to_owned(),
+        params: json!({"guid": "g-1", "state": "completed", "filePath": "/tmp/g-1.bin"}),
+        session_id: None,
+    };
+    assert!(native.targeted.deliver(progress).is_none());
+    assert_eq!(progresses.try_recv()?.params["state"], "completed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn tests_that_pinned_frame_ownership_checks_only_the_pinned_session() -> TestResult {
+    // The fixture answers both probes with `{}`: the frame is conclusively absent
+    // from the pinned session, and neither probe may go to any other session.
+    let (native, _, _, frame) = fixture().await?;
+
+    assert!(!pinned_frame_owns(&frame, "missing-frame").await?);
+
+    for method in ["Page.getFrameTree", "DOM.getDocument"] {
+        let calls = native.calls(method);
+        assert_eq!(calls.len(), 1, "{method} is probed once");
+        assert_eq!(
+            calls[0].1,
+            Some(SessionId::from("frame-session")),
+            "{method} runs on the pinned session only, never a fresh page resolution"
+        );
+    }
+    Ok(())
+}

@@ -87,11 +87,18 @@ impl PageAccess {
     /// The registry entry now describing this capability's tab, under this
     /// capability's page id, whatever target it currently sits on. `None`
     /// when no entry matches the tab with the creation's profile/context.
+    /// Absent profile/context on either side is not a different placement
+    /// (a listing may omit the sidecars the creation reply carried, or the
+    /// reverse); present-but-different still refuses adoption.
     async fn adopt_by_tab(&self) -> Result<Option<PageInfo>, CoreError> {
         if let Some(entry) = self.view.session.pages.get_info(self.page.clone()).await
             && entry.tab_id == self.original.tab_id
-            && entry.browser_profile_id == self.original.browser_profile_id
-            && entry.live_browser_context_id == self.original.live_browser_context_id
+            && (entry.browser_profile_id.is_none()
+                || self.original.browser_profile_id.is_none()
+                || entry.browser_profile_id == self.original.browser_profile_id)
+            && (entry.live_browser_context_id.is_none()
+                || self.original.live_browser_context_id.is_none()
+                || entry.live_browser_context_id == self.original.live_browser_context_id)
         {
             return Ok(Some(entry));
         }
@@ -102,8 +109,12 @@ impl PageAccess {
         else {
             return Ok(None);
         };
-        if found.browser_profile_id != self.original.browser_profile_id
-            || found.live_browser_context_id != self.original.live_browser_context_id
+        if !(found.browser_profile_id.is_none()
+            || self.original.browser_profile_id.is_none()
+            || found.browser_profile_id == self.original.browser_profile_id)
+            || !(found.live_browser_context_id.is_none()
+                || self.original.live_browser_context_id.is_none()
+                || found.live_browser_context_id == self.original.live_browser_context_id)
         {
             return Ok(None);
         }

@@ -146,6 +146,13 @@ fn handler<'a>(
                     )));
                 }
                 let tab_ids = to_tab_ids(ctx, page_ids).await?;
+                // `Browser.createTabGroup` has no color parameter (the color
+                // is auto-assigned), so a requested color is applied with
+                // `Browser.updateTabGroup` once the new group exists. Adding
+                // pages to an existing group (`groupId` given) is left alone:
+                // it only moves pages, per the tool description.
+                let is_new_group = args.group_id.is_none();
+                let requested_color = args.color;
                 let value = if let Some(group_id) = args.group_id {
                     ctx.browser
                         .cdp(
@@ -163,7 +170,26 @@ fn handler<'a>(
                         .cdp("Browser.createTabGroup", params, None)
                         .await?
                 };
-                let group: GroupResult = serde_json::from_value(value)?;
+                let mut group: GroupResult = serde_json::from_value(value)?;
+                if is_new_group {
+                    if let Some(color) = requested_color {
+                        let color = serde_json::to_value(color)?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        // An explicit color (including grey) is always applied:
+                        // the auto-assigned color is not guaranteed to match.
+                        let mut params = json!({ "groupId": group.group.group_id.clone() });
+                        if let Value::Object(object) = &mut params {
+                            object.insert("color".to_string(), Value::String(color));
+                        }
+                        group = serde_json::from_value(
+                            ctx.browser
+                                .cdp("Browser.updateTabGroup", params, None)
+                                .await?,
+                        )?;
+                    }
+                }
                 let resolved = with_pages(ctx, group.group).await?;
                 text_result(
                     format!("grouped into {}", format_group(&resolved)),

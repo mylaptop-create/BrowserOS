@@ -42,6 +42,14 @@ pub type RetainedGroupHook = Arc<
 /// taking over the predecessor's tab group.
 const HAND_OVER_WAIT: Duration = Duration::from_secs(5);
 
+/// Fast expiry for an empty ephemeral session: a handle-less probe that went quiet and
+/// holds no tab is done long before `complete_after` would otherwise reap it.
+const EMPTY_EPHEMERAL_IDLE: Duration = Duration::from_secs(60);
+
+/// Fast expiry for an empty persisted session: no open tab ownership and no dispatch in
+/// flight, so the longer wait only leaves a husk in the cockpit.
+const EMPTY_PERSISTED_IDLE: Duration = Duration::from_secs(120);
+
 /// Receives a session only after its end audit row is durable.
 pub type SessionCompletionHook = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -663,11 +671,66 @@ impl Sessions {
             .iter()
             .map(|(id, session)| (id.clone(), session.clone()))
             .collect();
-        let mut expired: Vec<(SessionId, &'static str)> = Vec::new();
+        let mut with_idle: Vec<(SessionId, Arc<Session>, Duration)> =
+            Vec::with_capacity(sessions.len());
         for (id, session) in sessions {
             let idle = session.idle_for(now).await;
+            with_idle.push((id, session, idle));
+        }
+        // Fast expiry below applies only to sessions holding no open tab. Resolve the
+        // durable half of that in one ledger query for every session idle long enough to
+        // qualify; the in-memory ownership snapshot is checked per session in the loop.
+        // If the ledger cannot be read, fail closed for this branch only: every candidate
+        // counts as tabful, so nothing is fast-expired, while the idle-timeout and
+        // completion branches keep their existing behaviour.
+        let candidate_ids: Vec<String> = with_idle
+            .iter()
+            .filter(|(_, session, idle)| {
+                let fast_idle_after = if session.is_ephemeral() {
+                    EMPTY_EPHEMERAL_IDLE
+                } else {
+                    EMPTY_PERSISTED_IDLE
+                };
+                *idle >= fast_idle_after
+            })
+            .map(|(id, _, _)| id.as_str().to_string())
+            .collect();
+        let ledger_tabful: HashSet<String> = match self
+            .session_tabs
+            .list_open_session_tabs(&candidate_ids)
+            .await
+        {
+            Ok(rows) => rows.into_iter().map(|row| row.session_id).collect(),
+            Err(error) => {
+                warn!(error = %error, "tab-ledger lookup failed; fast session expiry skipped");
+                candidate_ids.into_iter().collect()
+            }
+        };
+        let mut expired: Vec<(SessionId, &'static str)> = Vec::new();
+        for (id, session, idle) in with_idle {
+            let fast_idle_after = if session.is_ephemeral() {
+                EMPTY_EPHEMERAL_IDLE
+            } else {
+                EMPTY_PERSISTED_IDLE
+            };
             if idle >= self.idle_after {
                 expired.push((id, "idle timeout"));
+            } else if idle >= fast_idle_after
+                && session.active_dispatch_count().await == 0
+                && !ledger_tabful.contains(id.as_str())
+                && self
+                    .ownership
+                    .owned_pages(session.convo_id())
+                    .await
+                    .is_empty()
+            {
+                // Fast expiry of an empty session: nothing in flight and no tab held, in
+                // either the ownership snapshot or the durable ledger, so waiting out
+                // `complete_after` would only leave a husk. Sessions has no HelpRegistry,
+                // so a help-waiting session is not visible here; orphan-help resurrection
+                // in the http layer covers a session removed while its help request is
+                // still waiting.
+                expired.push((id, "completed"));
             } else if idle >= self.complete_after && session.active_dispatch_count().await == 0 {
                 // Per-session completion: this task's own dispatches went quiet and nothing is in
                 // flight, so it finished. teardown's stop_dispatches is the authority; this
@@ -985,6 +1048,135 @@ mod tests {
         assert_eq!(registry.count().await, 0);
         let detail = audit_log.get_task("s1").await?;
         assert!(detail.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sweep_fast_expires_an_ephemeral_session_idle_past_sixty_seconds() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        // Both thresholds sit far beyond the fast-expiry windows, so only the fast
+        // branch can sweep in these tests.
+        let registry = Sessions::new(
+            audit_log,
+            session_tabs,
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        let session = Session::new_with_declared_product(
+            SessionId::new("ephemeral-fast"),
+            ClientIdentity::Ephemeral {
+                slug: "agent".to_string(),
+                label: "Agent".to_string(),
+            },
+            ConversationIdentity::new("agent", "ephemeral-fast-label".to_string()),
+            "Codex".to_string(),
+            "1".to_string(),
+            None,
+            true,
+            Instant::now(),
+        );
+        registry.insert_for_testing(session).await;
+        // Resume before the sweep writes to SQLite; its worker runs on wall time.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        assert_eq!(registry.sweep_idle().await?, 1);
+        assert_eq!(registry.count().await, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sweep_fast_expires_a_pageless_persisted_session_idle_past_the_fast_window()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new(
+            audit_log,
+            session_tabs,
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        registry
+            .insert_for_testing(test_session("pageless-fast"))
+            .await;
+        // Resume before the sweep writes to SQLite; its worker runs on wall time.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::time::resume();
+        assert_eq!(registry.sweep_idle().await?, 1);
+        assert_eq!(registry.count().await, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sweep_does_not_fast_expire_a_tabful_persisted_session() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new(
+            audit_log,
+            session_tabs.clone(),
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        let session = test_session("tabful-fast");
+        registry.insert_for_testing(session.clone()).await;
+        registry
+            .ownership()
+            .claim_page(session.convo_id().clone(), browseros_core::PageId(1))
+            .await;
+        session_tabs.enqueue_claim_tab_for_session(
+            1,
+            None,
+            session.id().as_str().to_string(),
+            "a1".to_string(),
+            1,
+        );
+        session_tabs.drain_writes().await;
+        // Resume before the sweep writes to SQLite; its worker runs on wall time.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::time::resume();
+        assert_eq!(registry.sweep_idle().await?, 0);
+        assert!(registry.contains(session.id()).await);
+        assert_eq!(registry.count().await, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sweep_does_not_fast_expire_a_pageless_session_with_an_active_dispatch()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new(
+            audit_log,
+            session_tabs,
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        let session = test_session("busy-fast");
+        registry.insert_for_testing(session.clone()).await;
+        assert!(
+            session
+                .try_register_dispatch(DispatchId::new(), CancellationToken::new())
+                .await
+        );
+        // Resume before the sweep writes to SQLite; its worker runs on wall time.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::time::resume();
+        assert_eq!(registry.sweep_idle().await?, 0);
+        assert!(registry.contains(session.id()).await);
+        assert_eq!(registry.count().await, 1);
         Ok(())
     }
 

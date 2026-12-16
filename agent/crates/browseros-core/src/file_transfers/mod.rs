@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const CHOOSER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,31 +84,71 @@ impl FileTransfers {
     ) -> Result<DownloadedFile, CoreError> {
         let lock = self.state.operation(page.clone());
         let _operation = lock.lock_owned().await;
+        // Pin the target/session snapshot now: ownership checks below run against this
+        // session only, and the closing target comparison uses this target, so a
+        // mid-call navigation or target swap cannot lend the call another page's frame.
         let session = self.view.page_session(page.clone()).await?;
+        let pinned_target = session.target_id.clone();
+        let pinned_session = session.session.clone();
         self.enable_downloads().await?;
-        // Subscribe before dispatch: tiny/blob downloads can finish before the click ack.
-        let mut events = self.view.cdp_events();
+        // Subscribe after downloads are enabled and before the click — tiny/blob
+        // downloads can finish before the click ack — and hold both targeted receivers
+        // for the whole call. Targeted channels are unbounded, unlike the scoped
+        // broadcast relay whose lag can drop Browser.downloadWillBegin.
+        let (mut begins, mut progresses) = self.view.download_events();
         let input = self.view.input(page.clone()).await?;
-        let capture = async {
+        // A stream that already closed before the click (connection churn while the
+        // input was resolved) will never deliver an event; recreate the subscription
+        // once, here only. After the click, a closed stream instead disables its
+        // select branch below — recreating it then could lose the live download's guid.
+        if targeted_closed(&mut begins) || targeted_closed(&mut progresses) {
+            (begins, progresses) = self.view.download_events();
+        }
+        let capture = async move {
             let mut guid = None::<String>;
+            let mut begins_open = true;
+            let mut progresses_open = true;
             loop {
-                let event = events.recv().await.map_err(|error| {
-                    CoreError::Message(format!("Download event stream lost: {error}"))
-                })?;
+                if !begins_open && !progresses_open {
+                    // Both targeted streams closed after the click: no event can
+                    // arrive on them, and recreating mid-download would lose the
+                    // guid. Park here; the outer DOWNLOAD_TIMEOUT bounds the wait.
+                    std::future::pending::<()>().await;
+                    continue;
+                }
+                // Biased toward begins: a download's WillBegin is delivered before
+                // its Progress, so when both are queued the guid must be accepted
+                // before its first Progress is read. A closed stream (None)
+                // disables only its own branch; it never fails the download.
+                let received = tokio::select! {
+                    biased;
+                    event = begins.recv(), if begins_open => {
+                        if event.is_none() { begins_open = false; }
+                        event
+                    }
+                    event = progresses.recv(), if progresses_open => {
+                        if event.is_none() { progresses_open = false; }
+                        event
+                    }
+                };
+                let Some(event) = received else {
+                    continue;
+                };
                 match event.method.as_str() {
                     "Browser.downloadWillBegin" if guid.is_none() => {
                         if let Some(frame) = event.params["frameId"].as_str() {
-                            // A click may create the iframe that initiates its download. Prove
-                            // live ownership at the event, rather than freezing the frame tree
-                            // before the click or accepting another page's browser-wide event.
-                            match self
-                                .view
-                                .frame_session(page.clone(), FrameId(frame.into()))
-                                .await
-                            {
-                                Ok(_) => guid = event.params["guid"].as_str().map(str::to_owned),
+                            // A click may create the iframe that initiates its
+                            // download, so prove ownership live at the event — but
+                            // only against the pinned session, never a freshly
+                            // resolved page a target change could swap in.
+                            // Inconclusive (non-Target) failures tentatively accept
+                            // the guid: the Progress filePath plus downloaded_file's
+                            // on-disk check is authoritative. Target errors fail
+                            // fast, as the pinned scope is gone.
+                            match pinned_frame_owns(&pinned_session, frame).await {
+                                Ok(false) => {}
                                 Err(error @ CoreError::Target(_)) => return Err(error),
-                                Err(_) => {}
+                                _ => guid = event.params["guid"].as_str().map(str::to_owned),
                             }
                         }
                     }
@@ -141,7 +182,7 @@ impl FileTransfers {
         };
         let result = tokio::time::timeout(DOWNLOAD_TIMEOUT, transfer).await
             .map_err(|_| CoreError::Message("Download timed out after 60000ms; check for a Save As dialog or a blocked download".into()))??;
-        if self.view.page(page.clone()).await?.target_id != session.target_id {
+        if self.view.page(page.clone()).await?.target_id != pinned_target {
             return Err(crate::TargetError::PageTargetChanged(page).into());
         }
         Ok(result)
@@ -486,6 +527,67 @@ async fn downloaded_file(path: PathBuf) -> Result<DownloadedFile, CoreError> {
         "Download completed but no file exists at {}",
         path.display()
     )))
+}
+
+/// Whether a targeted receiver is already disconnected (and drained) before the click.
+/// An empty-but-open receiver is alive; a buffered event is consumed and counts as
+/// alive, as any pre-click event is by construction not this call's download.
+fn targeted_closed<T>(receiver: &mut mpsc::UnboundedReceiver<T>) -> bool {
+    matches!(
+        receiver.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    )
+}
+
+/// Whether `frame` appears in a `Page.getFrameTree` reply's `frameTree` value. Local
+/// frames only: remote (cross-process) frames are absent from the tree.
+fn frame_tree_owns(tree: &Value, frame: &str) -> bool {
+    tree["frame"]["id"].as_str() == Some(frame)
+        || tree["childFrames"]
+            .as_array()
+            .is_some_and(|children| children.iter().any(|child| frame_tree_owns(child, frame)))
+}
+
+/// Whether a `DOM.getDocument` node's subtree contains an embedding element for
+/// `frame`. Mirrors the ownership walk `BrowserView::frame_session` uses to resolve
+/// remote frames, but reads only the document it is given.
+fn document_owns_frame(node: &Value, frame: &str) -> bool {
+    if matches!(
+        node["nodeName"].as_str(),
+        Some("IFRAME" | "FRAME" | "OBJECT" | "EMBED" | "FENCEDFRAME")
+    ) && node["frameId"].as_str() == Some(frame)
+    {
+        return true;
+    }
+    for key in ["children", "shadowRoots"] {
+        if node[key]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|child| document_owns_frame(child, frame)))
+        {
+            return true;
+        }
+    }
+    node.get("contentDocument")
+        .is_some_and(|document| document_owns_frame(document, frame))
+}
+
+/// Frame ownership against the session pinned at `download` entry — never a freshly
+/// resolved page, so a target change mid-click cannot lend this call another target's
+/// frame. `Ok(true)` proves the frame belongs to the pinned page (its local frame
+/// tree, or a remote frame's embedding element in its document); `Ok(false)`
+/// conclusively does not. Errors propagate untouched: the caller fails fast on
+/// `Target` errors and tentatively accepts on any other, inconclusive failure.
+async fn pinned_frame_owns(pinned: &ProtocolSession, frame: &str) -> Result<bool, CoreError> {
+    let tree = pinned.send_value("Page.getFrameTree", json!({})).await?;
+    if frame_tree_owns(&tree["frameTree"], frame) {
+        return Ok(true);
+    }
+    // Remote frames can be absent from getFrameTree; their embedding element in the
+    // pinned document is the remaining pinned-only proof.
+    let document = pinned
+        .send_value("DOM.getDocument", json!({"depth": -1, "pierce": true}))
+        .await?;
+    Ok(document_owns_frame(&document["root"], frame))
 }
 
 #[cfg(test)]

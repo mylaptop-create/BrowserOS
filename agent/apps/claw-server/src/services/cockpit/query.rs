@@ -54,6 +54,9 @@ pub struct LiveTabProjection {
 pub struct LiveStateProjection {
     pub state: LiveActivityState,
     pub browser_tabs: Vec<LiveTabProjection>,
+    /// The browser snapshot was unavailable, so tabs could not be reconciled; the
+    /// session is carried only on its open tab ownership (see the degraded branch).
+    pub browser_unavailable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +138,7 @@ impl CockpitQuery {
                 live: LiveStateProjection {
                     state: LiveActivityState::Idle,
                     browser_tabs: Vec::new(),
+                    browser_unavailable: false,
                 },
             };
             if matches_filters(&projection, filters) {
@@ -152,10 +156,23 @@ impl CockpitQuery {
             .list_open_session_tabs(&session_ids)
             .await?;
         let Some(pages) = self.current_pages().await else {
+            // No snapshot to reconcile against: keep only sessions still connected
+            // with an open ownership row, and drop truly pageless ones.
             let connected = self.connected_session_ids().await;
+            let owned_session_ids = ownership
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<HashSet<_>>();
             return Ok(projected
                 .into_iter()
-                .filter(|projected| connected.contains(&projected.task.session_id))
+                .filter(|projected| {
+                    connected.contains(&projected.task.session_id)
+                        && owned_session_ids.contains(projected.task.session_id.as_str())
+                })
+                .map(|mut projected| {
+                    projected.live.browser_unavailable = true;
+                    projected
+                })
                 .collect());
         };
         let pages_by_tab = pages

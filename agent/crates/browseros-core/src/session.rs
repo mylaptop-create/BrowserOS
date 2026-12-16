@@ -17,7 +17,10 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{Mutex, broadcast, mpsc};
 
@@ -420,21 +423,94 @@ struct EvictingConnection {
     session: Weak<BrowserSession>,
 }
 
+/// Forgets a session when the send future that would have reported it gone
+/// is dropped before its reply completes — a caller timeout wrapping the
+/// send (which drops the inner future), a cancelled task, a bounded probe.
+/// Without this, eviction only ran on an observed `SessionGone` reply, so a
+/// dropped future left the dead session cached and every later command on
+/// the tab re-routed to it. The guard holds the dead session id by value;
+/// `forget_session` removes by value in every registry, so a replacement
+/// session attached meanwhile (a different id) is never evicted by this
+/// late forget.
+struct DropForget {
+    done: AtomicBool,
+    owner: Weak<BrowserSession>,
+    session_id: Option<SessionId>,
+}
+
+impl DropForget {
+    fn new(owner: Weak<BrowserSession>, session_id: SessionId) -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            owner,
+            session_id: Some(session_id),
+        }
+    }
+
+    fn complete(&self) {
+        self.done.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for DropForget {
+    fn drop(&mut self) {
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(session_id) = self.session_id.take() else {
+            return;
+        };
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        // Spawn, never await inline: drop may run while the caller is
+        // unwinding (possibly holding a registry lock the forget needs),
+        // so the forget contends for those locks from its own task instead
+        // of deadlocking or blocking the drop. Outside a runtime there is
+        // nowhere to spawn, and a panic in `Drop` would abort — skip.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            owner.forget_session(&session_id).await;
+        });
+    }
+}
+
 impl EvictingConnection {
     /// Awaits one send, forgetting the session it went to when Chromium refused it as gone.
+    /// The `DropForget` guard covers the reply never being observed (see its
+    /// docs); a completed send marks it done once any synchronous forget for
+    /// a refused reply has finished.
     async fn evicting<T>(
         &self,
         session: Option<&SessionId>,
+        method: &str,
         names_other: impl FnOnce() -> bool,
         reply: BoxFuture<'_, Result<T, CdpError>>,
     ) -> Result<T, CdpError> {
+        // A refusal about a session the params *name* (e.g. detach sent on a
+        // parent) must forget neither synchronously nor on drop.
+        let evictable = session.is_some() && !names_other();
+        // The file-chooser intercept setup is exempt from the drop guard: its
+        // lease owns restoration on drop, and evicting the session here would
+        // race/remove the intercepted entry before the lease's restore reads it.
+        // A completed stale refusal still forgets synchronously below.
+        let guard = if evictable && method != "Page.setInterceptFileChooserDialog" {
+            session.map(|id| DropForget::new(self.session.clone(), id.clone()))
+        } else {
+            None
+        };
         let reply = reply.await;
         if matches!(reply, Err(CdpError::SessionGone))
+            && evictable
             && let Some(session_id) = session
-            && !names_other()
             && let Some(owner) = self.session.upgrade()
         {
             owner.forget_session(session_id).await;
+        }
+        if let Some(guard) = &guard {
+            guard.complete();
         }
         reply
     }
@@ -465,6 +541,7 @@ impl CdpConnection for EvictingConnection {
         let names_other = names_other_session(&params, session);
         Box::pin(self.evicting(
             session,
+            method,
             move || names_other,
             self.inner.send(method, params, session),
         ))
@@ -478,6 +555,7 @@ impl CdpConnection for EvictingConnection {
     ) -> BoxFuture<'a, Result<String, CdpError>> {
         Box::pin(self.evicting(
             session,
+            method,
             move || raw_names_other_session(params_json, session),
             self.inner.send_raw_json(method, params_json, session),
         ))
@@ -494,6 +572,7 @@ impl CdpConnection for EvictingConnection {
         Box::pin(
             self.evicting(
                 session,
+                method,
                 move || names_other,
                 self.inner
                     .send_at_epoch(expected_epoch, method, params, session),
@@ -511,6 +590,7 @@ impl CdpConnection for EvictingConnection {
         Box::pin(
             self.evicting(
                 session,
+                method,
                 move || raw_names_other_session(params_json, session),
                 self.inner
                     .send_raw_json_at_epoch(expected_epoch, method, params_json, session),
@@ -527,6 +607,7 @@ impl CdpConnection for EvictingConnection {
         let names_other = names_other_session(&params, session);
         Box::pin(self.evicting(
             session,
+            method,
             move || names_other,
             self.inner.send_raw(method, params, session),
         ))
@@ -543,6 +624,7 @@ impl CdpConnection for EvictingConnection {
         Box::pin(
             self.evicting(
                 session,
+                method,
                 move || names_other,
                 self.inner
                     .send_raw_at_epoch(expected_epoch, method, params, session),
