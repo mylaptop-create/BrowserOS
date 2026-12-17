@@ -26,11 +26,21 @@ Legend: ✅ fixed & verified live · 🧪 fixed, unit/integration green, live re
 
 | # | Issue | State |
 |---|---|---|
-| 13 | Cold-session open under multi-agent contention: `Page.enable` timeout ~22 s, 1/12 cold stress pass | ⛔ needs quiet browser; retry currently limited to refusal-class errors. Candidate fix: retry/re-acquire on timeout-class for the first attach only, behind the existing one-target-change contract. |
+| 13 | Cold-session open under multi-agent contention: `Page.enable` timeout ~22 s | 🧪 fixed in code — one admission-level setup-timeout retry (activate+attach re-run; only idempotent enables ran) + failed attachment detached; awaiting live re-gate on a quiet-ish browser |
 | 14 | Tab-group colour off-by-one (blue→grey, red→blue, green→red) | ⛔ Chromium CDP handler, outside this tree; live contract test pins it |
 | 15 | C3: close tab on failed bound open | 🅿️ parked — safety tests pin "nothing closed"; orphan sweep covers leaks |
-| 16 | MCP `download` tool on GUI builds | 🧪 fixed in code; UI path (click link / navigate to file URL) still recommended |
+| 16 | MCP `download` tool | ✅ re-fixed — start (60 s) vs completion (30 min) bounds, pre-click queue drain, tentative-GUID replacement, download events mirrored to the broadcast (playwright watcher no longer blinded) |
 | 17 | PR #4035 upstream | ⛔ now `CONFLICTING` after upstream moved past `8748f36cc`; refresh by rebasing this branch or open a follow-up PR |
+| 18 | Dead-handle successor tombstone | ✅ rebind_replacement CAS (ephemeral successors fast-expire, then every resend minted a session) |
+| 19 | Promotion before durable start | ✅ demote() rollback on DB error |
+| 20 | Fast-expiry TOCTOU | ✅ idle + dispatch re-check immediately before remove |
+| 21 | Group colour update after create | ✅ one retry, then tolerate (no duplicate group on retry) |
+| 22 | DropForget eviction on any timeout/cancel | ⛔ next: evict only on observed session-gone; probes/reads currently arm eviction on cancellation (audit 2026-12-17) |
+| 23 | Context-scoped fail-open when scope has no `browser_context_id` | ⛔ next: fail closed (`scope.context()?`) in eligible/project_reply paths |
+| 24 | `reregister_during_load` strict while `adopt_by_tab` relaxed | ⛔ next: same absent-compatible predicate |
+| 25 | Receipt removed before fallible reinsert | ⛔ next: swap under one write lock |
+| 26 | Group-join retry aborts early on retryable `Ok(None)` | ⛔ next: use the 5-attempt budget |
+| 27 | Stale window carried across rebind | ⛔ next: carry only when same tab and meta absent |
 
 ## Environment notes
 

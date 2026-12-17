@@ -28,6 +28,6 @@ patched sources so the whole history travels with the branch.
 
 - Credentials, SSH aliases, profile databases and cookies are **not** part of this
   archive (or are redacted). This folder only carries engineering logs.
-- Binary artefacts live outside git in `../_neo-backups/` (see the repo root one
-  level up: `BrowserOS-Neo-backups`).
+- Binary artefacts live outside git in `/media/yash/UbuntuData/Github/_neo-backups/`
+  (the two `browseros-neo-build-*.tar.gz` archives, one level above `BrowserOS-Neo`).
 - `docs/neo-patched/STATUS.md` is the live, current issue board — read that first.
