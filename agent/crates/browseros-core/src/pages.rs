@@ -214,6 +214,18 @@ pub(crate) fn incarnation_is_stale(err: &CoreError) -> bool {
         || text.contains("target not found")
 }
 
+/// An unanswered session-setup enable. Only idempotent domain enables ran, no page command,
+/// so the whole admission may be retried once: a dormant renderer (a GUI tab whose activation
+/// lost a race) often answers the same enable on the next activate+attach. Never used for
+/// navigation or page commands, whose effect may already have happened.
+pub(crate) fn setup_timeout(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::Cdp(browseros_cdp::CdpError::Timeout { method })
+            if method.as_str() == "Page.enable" || method.as_str() == "DOM.enable"
+    )
+}
+
 impl PageManager {
     #[must_use]
     pub fn new(cdp: Arc<dyn CdpConnection>, hooks: PageManagerHooks) -> Self {
@@ -584,6 +596,10 @@ impl PageManager {
         // A target *change* keeps the original contract: retried once, refused
         // on the second (`admission_retries_one_target_replacement_and_rejects_a_second`).
         let mut changes = 0u8;
+        // One admission-level retry for a setup timeout (see `setup_timeout`). A dormant
+        // renderer that missed the first activation usually answers after the retry's
+        // activate; a genuinely dead one is still bounded, never retried four times.
+        let mut setup_retries = 0u8;
         for attempt in 0..4u8 {
             let before = match self
                 .refresh_with_epoch(page_id.clone(), guard.clone())
@@ -622,6 +638,16 @@ impl PageManager {
                         250u64 + 250 * u64::from(attempt),
                     ))
                     .await;
+                    continue;
+                }
+                Err(err) if setup_timeout(&err) && setup_retries < 1 => {
+                    // A dormant renderer (GUI tab whose activation lost the race to a
+                    // pair swap) answers nothing, not even Page.enable. Only setup
+                    // enables ran, so one full re-admission is safe; the retry path
+                    // activates the fresh tab before attaching.
+                    setup_retries += 1;
+                    last = Some(err);
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -1676,6 +1702,18 @@ impl PageManager {
                 ready = Some((session_id, session));
                 break;
             }
+            // A failed enable leaves the attachment behind. Drop it (registry and
+            // browser side, bounded) so the next attempt — or a later call — does not
+            // inherit a dormant session and leak one attachment per failed attempt.
+            self.detach_session(&session_id).await;
+            let _ = tokio::time::timeout(
+                timeouts::TAB_ACTIVATION_TIMEOUT,
+                root.send::<_, Value>(
+                    "Target.detachFromTarget",
+                    json!({ "sessionId": session_id.as_str() }),
+                ),
+            )
+            .await;
         }
         let (session_id, session) = match ready {
             Some(pair) => pair,
