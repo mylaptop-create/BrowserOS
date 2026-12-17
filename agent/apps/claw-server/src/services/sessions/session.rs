@@ -160,6 +160,14 @@ impl Session {
             .is_ok()
     }
 
+    /// Puts a promoted session back to ephemeral when recording its start failed. Without
+    /// this, a failed start leaves a session that is no longer ephemeral — so it can never
+    /// be promoted again and its start row is never written — and that no longer fast-expires
+    /// like an abandoned probe. Only the promoting call reverts, before real work runs.
+    pub fn demote(&self) {
+        self.ephemeral.store(true, Ordering::Release);
+    }
+
     pub fn mark_used(&self) {
         self.usage.mark_used();
     }

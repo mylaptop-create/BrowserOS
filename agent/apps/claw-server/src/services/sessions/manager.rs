@@ -396,6 +396,33 @@ impl Sessions {
         entry.replacement.get_or_insert(candidate).clone()
     }
 
+    /// Rebinds a tombstone whose recorded successor is no longer live, and returns the
+    /// binding that answers afterwards.
+    ///
+    /// An ephemeral successor now fast-expires after 60 s idle, so "adopted, then gone"
+    /// is routine. A tombstone left pointing at the dead one makes every resend mint
+    /// another session (and, for an opener, another task row). Compare-and-set on `stale`:
+    /// a concurrent caller that already adopted a live replacement wins and keeps its
+    /// binding; ours is returned only when it was actually stored.
+    pub async fn rebind_replacement(
+        &self,
+        handle: &SessionId,
+        stale: &SessionId,
+        candidate: SessionId,
+    ) -> SessionId {
+        let mut entries = self.retired.write().await;
+        let entry = entries.entry(handle.clone()).or_insert_with(|| Retired {
+            at: Instant::now(),
+            cause: RetirementCause::Closed,
+            replacement: None,
+            origin: None,
+        });
+        if entry.replacement.as_ref() == Some(stale) {
+            entry.replacement = Some(candidate.clone());
+        }
+        entry.replacement.clone().unwrap_or(candidate)
+    }
+
     async fn retire(&self, session: &Session, cause: RetirementCause) {
         let label = session.label().await;
         let origin = RetiredOrigin {
@@ -706,7 +733,7 @@ impl Sessions {
                 candidate_ids.into_iter().collect()
             }
         };
-        let mut expired: Vec<(SessionId, &'static str)> = Vec::new();
+        let mut expired: Vec<(SessionId, &'static str, Duration)> = Vec::new();
         for (id, session, idle) in with_idle {
             let fast_idle_after = if session.is_ephemeral() {
                 EMPTY_EPHEMERAL_IDLE
@@ -714,7 +741,7 @@ impl Sessions {
                 EMPTY_PERSISTED_IDLE
             };
             if idle >= self.idle_after {
-                expired.push((id, "idle timeout"));
+                expired.push((id, "idle timeout", self.idle_after));
             } else if idle >= fast_idle_after
                 && session.active_dispatch_count().await == 0
                 && !ledger_tabful.contains(id.as_str())
@@ -730,16 +757,29 @@ impl Sessions {
                 // so a help-waiting session is not visible here; orphan-help resurrection
                 // in the http layer covers a session removed while its help request is
                 // still waiting.
-                expired.push((id, "completed"));
+                expired.push((id, "completed", fast_idle_after));
             } else if idle >= self.complete_after && session.active_dispatch_count().await == 0 {
                 // Per-session completion: this task's own dispatches went quiet and nothing is in
                 // flight, so it finished. teardown's stop_dispatches is the authority; this
                 // active-count check is a best-effort filter, like the idle-timeout path beside it.
-                expired.push((id, "completed"));
+                expired.push((id, "completed", self.complete_after));
             }
         }
         let mut removed = 0;
-        for (id, reason) in expired {
+        for (id, reason, required_idle) in expired {
+            // Re-check immediately before teardown. The sweep snapshots idle times and then
+            // awaits the ledger, ownership and dispatch queries; a touch or a dispatch that
+            // landed in that window must keep the session rather than be torn down under the
+            // caller. `remove` stops dispatches itself, so this stays best-effort, but it now
+            // covers the whole query window instead of only the first snapshot.
+            let Some(session) = self.lookup(&id).await else {
+                continue;
+            };
+            if session.idle_for(Instant::now()).await < required_idle
+                || session.active_dispatch_count().await > 0
+            {
+                continue;
+            }
             if self.remove(&id, "closed", Some(reason)).await? {
                 removed += 1;
             }

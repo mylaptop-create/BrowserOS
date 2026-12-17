@@ -1136,7 +1136,8 @@ impl ClawMcpService {
         if start != HandlelessStart::OpenTask || !session.promote() {
             return Ok(());
         }
-        self.state
+        if let Err(error) = self
+            .state
             .audit_log
             .record_session_start(
                 session.id().as_str(),
@@ -1147,12 +1148,17 @@ impl ClawMcpService {
                 session.client_version(),
             )
             .await
-            .map_err(|error| {
-                McpError::internal_error(
-                    format!("promoting an ephemeral session failed: {error}"),
-                    None,
-                )
-            })?;
+        {
+            // The promotion already left ephemeral state. Without a start row the session
+            // is a task no cockpit/audit can see, and a later promotion can never record it
+            // (promote() answers false). Put it back so the next real work retries the
+            // start, and an abandoned probe still fast-expires.
+            session.demote();
+            return Err(McpError::internal_error(
+                format!("promoting an ephemeral session failed: {error}"),
+                None,
+            ));
+        }
         // The ephemeral mint skipped the start analytics, so the promotion emits it now. Its
         // teardown emits the matching end analytics once the session is no longer ephemeral,
         // keeping the start/end analytics paired.
@@ -1268,7 +1274,7 @@ impl ClawMcpService {
             HandlelessStart::Ephemeral => self.mint_ephemeral_session(client).await?,
             HandlelessStart::OpenTask => self.mint_session(client).await?,
         };
-        let winner = self
+        let mut winner = self
             .state
             .sessions
             .adopt_replacement(retired, mine_handle.clone())
@@ -1279,11 +1285,35 @@ impl ClawMcpService {
         }
         // The winner inserted its session before it adopted, and adoption is serialized, so
         // a winner that is still live is visible here. One that is not was torn down in the
-        // gap; keep mine rather than chase a chain of tombstones.
-        let Some(session) = self.state.sessions.lookup(&winner).await else {
+        // gap — with ephemeral successors that is now routine, they fast-expire — and
+        // leaving the tombstone pointing at the dead id would mint a fresh session on every
+        // resend. Rebind it to ours when the recorded winner is still that stale one; a
+        // concurrent caller that already adopted a live replacement wins and is reused.
+        let reuse = match self.state.sessions.lookup(&winner).await {
+            Some(session) => Some(session),
+            None => {
+                let rebound = self
+                    .state
+                    .sessions
+                    .rebind_replacement(retired, &winner, mine_handle.clone())
+                    .await;
+                if rebound != winner {
+                    winner = rebound;
+                }
+                self.state.sessions.lookup(&winner).await
+            }
+        };
+        let Some(session) = reuse else {
+            // Nothing live after the rebind (a concurrent binding expired too): keep ours
+            // rather than chase a chain of tombstones. Ours is the binding when the rebind
+            // succeeded, so the next resend resolves to it.
             self.continue_task(retired, &mine.session).await?;
             return Ok((mine, mine_handle));
         };
+        if winner == mine_handle {
+            self.continue_task(retired, &mine.session).await?;
+            return Ok((mine, mine_handle));
+        }
         if let Err(error) = self
             .state
             .sessions

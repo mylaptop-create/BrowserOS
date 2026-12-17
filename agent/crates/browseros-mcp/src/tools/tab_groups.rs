@@ -7,6 +7,7 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::warn;
 
 // One literal behind both the description and the exported span (see `tabs`).
 macro_rules! resume_guidance {
@@ -178,16 +179,43 @@ fn handler<'a>(
                             .unwrap_or_default()
                             .to_string();
                         // An explicit color (including grey) is always applied:
-                        // the auto-assigned color is not guaranteed to match.
+                        // the auto-assigned color is not guaranteed to match. The update
+                        // re-reads the group list, which can race the create's settle, so
+                        // one retry. If the color still fails, keep the created group and
+                        // report it: failing the call here would make a retrying caller
+                        // create a duplicate group for a group that already exists.
                         let mut params = json!({ "groupId": group.group.group_id.clone() });
                         if let Value::Object(object) = &mut params {
                             object.insert("color".to_string(), Value::String(color));
                         }
-                        group = serde_json::from_value(
-                            ctx.browser
-                                .cdp("Browser.updateTabGroup", params, None)
-                                .await?,
-                        )?;
+                        let mut retried = false;
+                        loop {
+                            match ctx
+                                .browser
+                                .cdp("Browser.updateTabGroup", params.clone(), None)
+                                .await
+                            {
+                                Ok(value) => {
+                                    group = serde_json::from_value(value)?;
+                                    break;
+                                }
+                                Err(error) if !retried => {
+                                    retried = true;
+                                    warn!(
+                                        %error,
+                                        "tab group color update raced the create; retrying once"
+                                    );
+                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                }
+                                Err(error) => {
+                                    warn!(
+                                        %error,
+                                        "tab group color update failed; keeping the created group"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 let resolved = with_pages(ctx, group.group).await?;
