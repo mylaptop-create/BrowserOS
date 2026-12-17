@@ -597,10 +597,7 @@ impl BrowserView {
                 merged.url.clone_from(&snapshot.url);
             }
         }
-        if let Ok(mut receipts) = self.creation_receipts.write() {
-            receipts.remove(&committed.page_id);
-        }
-        self.retain_created_page(PageCreation {
+        self.replace_created_page(PageCreation {
             original: merged.clone(),
             guard: guard.clone(),
         })?;
@@ -903,6 +900,24 @@ impl BrowserView {
         } else {
             receipts.insert(creation.original.page_id.clone(), creation);
         }
+        Ok(())
+    }
+
+    /// Pins a page's new committed incarnation into the receipt map, replacing the
+    /// preliminary one.
+    ///
+    /// Unlike [`Self::retain_created_page`] this does not refuse a different incarnation:
+    /// the caller has already resolved the replacement, and the receipt must follow it.
+    /// The epoch guard is checked *before* the swap and the map is left untouched when
+    /// that check fails — a removed-then-refused receipt (the old remove + insert) lost
+    /// the pin and left the next strict retention unable to recognise the committed tab.
+    fn replace_created_page(&self, creation: PageCreation) -> Result<(), CoreError> {
+        let mut receipts = self
+            .creation_receipts
+            .write()
+            .map_err(|_| CoreError::Message("creation receipt lock poisoned".into()))?;
+        creation.guard.check(self.session.connection().as_ref())?;
+        receipts.insert(creation.original.page_id.clone(), creation);
         Ok(())
     }
 
@@ -1959,6 +1974,12 @@ impl BrowserView {
                                     creating_view = self.with_expected_created_page(&committed)?;
                                     access = PageAccess::new(creating_view.clone(), committed);
                                 }
+                                // Nothing unique to rebind to yet (the original tab is
+                                // still the listed one, or siblings race): the join error
+                                // was retryable and the budget is not spent, so re-poll
+                                // freshness and retry inside the same loop instead of
+                                // failing an open whose tab is still healthy.
+                                Ok(None) if attempt < MAX_ATTEMPTS => {}
                                 _ => {
                                     let mapped = match self.validate_group(group, None).await {
                                         Err(

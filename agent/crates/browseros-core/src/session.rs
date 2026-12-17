@@ -429,15 +429,24 @@ struct EvictingConnection {
     session: Weak<BrowserSession>,
 }
 
-/// Forgets a session when the send future that would have reported it gone
-/// is dropped before its reply completes — a caller timeout wrapping the
-/// send (which drops the inner future), a cancelled task, a bounded probe.
-/// Without this, eviction only ran on an observed `SessionGone` reply, so a
-/// dropped future left the dead session cached and every later command on
-/// the tab re-routed to it. The guard holds the dead session id by value;
-/// `forget_session` removes by value in every registry, so a replacement
-/// session attached meanwhile (a different id) is never evicted by this
-/// late forget.
+/// Evicts a session that died while the send future reporting it was dropped
+/// before its reply completed — a cancelled task, a bounded probe whose own
+/// deadline fired, a caller that gave up.
+///
+/// A dropped future is not proof of death, though, and this must not be
+/// treated as one: a caller timeout (a probe, a readiness poll, a screenshot
+/// whose screencast fallback reuses the same session) drops the future while
+/// the session is alive and merely slow. Forgetting then would strip the
+/// detach hook and the file-chooser intercept off a live session — the chooser
+/// stays installed in Chromium and is never restored, so the next attach leaks
+/// a second attachment. So a drop only *suspects* a death; it confirms it with
+/// one cheap read on the raw (non-evicting) connection and forgets only a
+/// session Chromium actually refuses as gone. An inconclusive probe (timeout,
+/// protocol error) keeps the session, and a later command's `SessionGone`
+/// refusal still evicts synchronously. The guard holds the suspected session
+/// id by value; `forget_session` removes by value in every registry, so a
+/// replacement session attached meanwhile (a different id) is never evicted by
+/// this late forget.
 struct DropForget {
     done: AtomicBool,
     owner: Weak<BrowserSession>,
@@ -478,7 +487,24 @@ impl Drop for DropForget {
             return;
         };
         handle.spawn(async move {
-            owner.forget_session(&session_id).await;
+            // Confirm the death before evicting (see the guard's docs). The raw
+            // connection, not this session's evicting view: a probe must not arm
+            // another eviction for the same id. `Target.getTargetInfo` with no
+            // targetId answers with the target the session is attached to — it
+            // reads only, and any live answer means the session is usable.
+            let probe = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                owner.connection.send(
+                    "Target.getTargetInfo",
+                    serde_json::json!({}),
+                    Some(&session_id),
+                ),
+            )
+            .await;
+            let gone = matches!(probe, Ok(Err(error)) if session_gone(&error));
+            if gone {
+                owner.forget_session(&session_id).await;
+            }
         });
     }
 }
@@ -508,7 +534,7 @@ impl EvictingConnection {
             None
         };
         let reply = reply.await;
-        if matches!(reply, Err(CdpError::SessionGone))
+        if matches!(&reply, Err(error) if session_gone(error))
             && evictable
             && let Some(session_id) = session
             && let Some(owner) = self.session.upgrade()
@@ -519,6 +545,21 @@ impl EvictingConnection {
             guard.complete();
         }
         reply
+    }
+}
+
+/// Whether an error says Chromium refused the session as gone. The client normalises the
+/// protocol text into `SessionGone`, but the text form is accepted too so a transport (or a
+/// fake) that surfaces it as `Protocol` still evicts.
+fn session_gone(error: &CdpError) -> bool {
+    match error {
+        CdpError::SessionGone => true,
+        CdpError::Protocol { message, .. } => {
+            let lowered = message.to_lowercase();
+            lowered.contains("no session with given id")
+                || lowered.contains("session with given id not found")
+        }
+        _ => false,
     }
 }
 
@@ -797,6 +838,91 @@ mod tests {
             let enabled = accessibility_enabled_sessions(build).await?;
             assert_eq!(enabled, expected, "{name}");
         }
+        Ok(())
+    }
+    /// A dropped send only *suspects* a death: the guard confirms with one read on the
+    /// raw connection. A live session must survive a caller timeout (forgetting it
+    /// strips its detach hook and file-chooser intercept and leaks an attachment), and a
+    /// session the browser refuses as gone must still be evicted so the next acquisition
+    /// attaches anew.
+    #[tokio::test]
+    async fn tests_that_a_dropped_send_evicts_only_a_session_the_browser_confirms_gone()
+    -> Result<(), Box<dyn Error>> {
+        let connection = TestConnection::new([]);
+        connection.always(
+            "Browser.getTabs",
+            json!({ "tabs": [{
+                "tabId": 7, "targetId": "target-7", "url": "https://example.com",
+                "title": "Example", "isActive": true, "isLoading": false, "loadProgress": 1.0,
+                "isPinned": false, "isHidden": false, "windowId": 3
+            }] }),
+        )?;
+        for method in [
+            "Page.enable",
+            "DOM.enable",
+            "Accessibility.enable",
+            "Runtime.runIfWaitingForDebugger",
+            "Target.setAutoAttach",
+            "Target.getTargetInfo",
+        ] {
+            connection.always(method, json!({}))?;
+        }
+        // The command whose future the caller drops: it never answers.
+        connection.always("Runtime.evaluate", crate::testing::cdp_pending())?;
+        let session = BrowserSession::new(connection.clone(), BrowserSessionHooks::default());
+        let page_id = session
+            .pages
+            .list()
+            .await?
+            .first()
+            .ok_or("no listed page")?
+            .page_id
+            .clone();
+        let page = session.pages.get_session(page_id.clone()).await?;
+        let live_session = page.session_id.clone();
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                page.session.send_value("Runtime.evaluate", json!({}))
+            )
+            .await
+            .is_err(),
+            "the dropped command must not answer"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            connection
+                .calls()?
+                .into_iter()
+                .any(|call| call.method == "Target.getTargetInfo"
+                    && call.session.as_ref() == Some(&live_session)),
+            "a dropped send confirms the suspected death before evicting"
+        );
+        assert_eq!(
+            session.pages.get_session(page_id.clone()).await?.session_id,
+            live_session,
+            "a live session survives a caller timeout"
+        );
+
+        connection.always(
+            "Target.getTargetInfo",
+            crate::testing::cdp_error("No session with given id"),
+        )?;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                page.session.send_value("Runtime.evaluate", json!({}))
+            )
+            .await
+            .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let reacquired = session.pages.get_session(page_id).await?;
+        assert_ne!(
+            reacquired.session_id, live_session,
+            "a confirmed-dead session is forgotten, so the next acquisition attaches anew"
+        );
         Ok(())
     }
 }

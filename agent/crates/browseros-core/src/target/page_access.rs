@@ -10,6 +10,14 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// Whether two optional placement values disagree with both present. An absent value on
+/// either side is compatible, mirroring `adopt_by_tab`'s relaxation.
+fn absent_compatible_differs<T: PartialEq>(found: Option<&T>, original: Option<&T>) -> bool {
+    found
+        .zip(original)
+        .is_some_and(|(found, original)| found != original)
+}
+
 pub(crate) struct PageAccess {
     view: BrowserView,
     page: crate::PageId,
@@ -141,9 +149,19 @@ impl PageAccess {
         else {
             return Ok(self.original.clone());
         };
+        // Same absent-compatible rule as `adopt_by_tab`: a mid-load listing that omits
+        // placement/meta still describes the same page (a present-but-different value
+        // is a real replacement), so an absent field must not turn a recoverable
+        // mid-load listing into `PageTargetChanged`.
         if found.target_id != self.target
-            || found.browser_profile_id != self.original.browser_profile_id
-            || found.live_browser_context_id != self.original.live_browser_context_id
+            || absent_compatible_differs(
+                found.browser_profile_id.as_ref(),
+                self.original.browser_profile_id.as_ref(),
+            )
+            || absent_compatible_differs(
+                found.live_browser_context_id.as_ref(),
+                self.original.live_browser_context_id.as_ref(),
+            )
         {
             return Err(TargetError::PageTargetChanged(self.page.clone()).into());
         }
@@ -1348,5 +1366,21 @@ mod frame_tests {
             "a method with a live targeted subscriber must bypass the broadcast"
         );
         Ok(())
+    }
+    /// `adopt_by_tab`'s relaxation, shared by `reregister_during_load`: a mid-load
+    /// listing that omits placement/meta still describes the same page, so it must not
+    /// turn a recoverable listing into `PageTargetChanged`; a present-but-different value
+    /// still refuses.
+    #[test]
+    fn tests_that_absent_placement_meta_is_compatible_and_a_difference_is_not() {
+        use super::absent_compatible_differs;
+
+        let a = "profile-a".to_owned();
+        let b = "profile-b".to_owned();
+        assert!(!absent_compatible_differs(Some(&a), Some(&a)));
+        assert!(absent_compatible_differs(Some(&a), Some(&b)));
+        assert!(!absent_compatible_differs(None, Some(&a)));
+        assert!(!absent_compatible_differs(Some(&a), None));
+        assert!(!absent_compatible_differs(None::<&String>, None::<&String>));
     }
 }

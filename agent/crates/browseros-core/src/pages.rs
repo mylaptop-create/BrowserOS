@@ -389,8 +389,8 @@ impl PageManager {
                     if existing.target_id != target_id {
                         stale_target = Some(existing.target_id.clone());
                     }
-                    let prior_window = existing.window_id;
-                    *existing = page_info_from_tab(page_id.clone(), tab, prior_window);
+                    let updated = page_info_from_tab(page_id.clone(), tab, Some(existing));
+                    *existing = updated;
                 }
                 if let Some(stale_target) = stale_target {
                     state.sessions.remove(&stale_target);
@@ -494,8 +494,8 @@ impl PageManager {
                         if existing.target_id != target_id {
                             stale_target = Some(existing.target_id.clone());
                         }
-                        let prior_window = existing.window_id;
-                        *existing = page_info_from_tab(page_id.clone(), tab, prior_window);
+                        let updated = page_info_from_tab(page_id.clone(), tab, Some(existing));
+                        *existing = updated;
                     }
                     if let Some(stale_target) = stale_target {
                         state.sessions.remove(&stale_target);
@@ -1055,7 +1055,7 @@ impl PageManager {
             .await;
         match refreshed {
             Ok(result) => {
-                let updated = page_info_from_tab(page_id.clone(), result.tab, info.window_id);
+                let updated = page_info_from_tab(page_id.clone(), result.tab, Some(&info));
                 let mut state = self.state.lock().await;
                 if let Some(guard) = &guard {
                     guard.check(self.cdp.as_ref())?;
@@ -1424,7 +1424,7 @@ impl PageManager {
         let mut fresh = page_info_from_tab(
             creation.original.page_id.clone(),
             tab,
-            creation.original.window_id,
+            Some(&creation.original),
         );
         if fresh.url.is_empty() {
             fresh.url.clone_from(&creation.original.url);
@@ -1832,14 +1832,8 @@ impl PageManager {
         page_id: PageId,
         tab: NativeTab,
     ) -> Result<PageInfo, CoreError> {
-        let prior_window = self
-            .state
-            .lock()
-            .await
-            .pages
-            .get(&page_id)
-            .and_then(|info| info.window_id);
-        let updated = page_info_from_tab(page_id.clone(), tab, prior_window);
+        let prior = self.state.lock().await.pages.get(&page_id).cloned();
+        let updated = page_info_from_tab(page_id.clone(), tab, prior.as_ref());
         let mut state = self.state.lock().await;
         // As in `refresh_with_epoch`: this reply was applied now, so no listing
         // started earlier may rewrite or prune it with an older reply.
@@ -1906,8 +1900,14 @@ struct NativeTabReply {
     tab: NativeTab,
 }
 
-fn page_info_from_tab(page_id: PageId, tab: NativeTab, prior_window: Option<WindowId>) -> PageInfo {
+fn page_info_from_tab(page_id: PageId, tab: NativeTab, prior: Option<&PageInfo>) -> PageInfo {
     let NativeTab { tab, meta } = tab;
+    // A reply that omits `windowId` keeps the prior entry's window, but only for the
+    // *same* tab: a collapse rebind (same page id, new tab id) must not inherit the
+    // dead tab's window, or a window-pinned scope could admit a page that moved.
+    let carried_window = prior
+        .filter(|prior| prior.tab_id == TabId(tab.tab_id))
+        .and_then(|prior| prior.window_id);
     PageInfo {
         page_id,
         target_id: TargetId(tab.target_id),
@@ -1919,11 +1919,11 @@ fn page_info_from_tab(page_id: PageId, tab: NativeTab, prior_window: Option<Wind
         load_progress: tab.load_progress,
         is_pinned: tab.is_pinned,
         // A reply that omits `windowId` keeps the prior entry's window:
-        // callers pass `prior_window` only for target/tab-matched entries
-        // (a listing hit or collapse, a refresh of a known entry, a creation
+        // callers pass `prior` only for target/tab-matched entries (a
+        // listing hit or collapse, a refresh of a known entry, a creation
         // readback), never for a newly seen tab. A present windowId always
         // wins, so a real move reported by the native is never masked.
-        window_id: tab.window_id.map(WindowId).or(prior_window),
+        window_id: tab.window_id.map(WindowId).or(carried_window),
         index: tab.index,
         group_id: tab.group_id,
         browser_profile_id: meta.browser_profile_id,
@@ -1976,6 +1976,52 @@ mod tests {
             ("Accessibility.enable", json!({})),
             ("Runtime.runIfWaitingForDebugger", json!({})),
         ]
+    }
+
+    /// A reply that omits `windowId` keeps the old window only for the *same* tab. A
+    /// collapse rebind (same page id, new tab id) must not inherit it, or a
+    /// window-pinned scope could admit a page that moved to another window.
+    #[test]
+    fn tests_that_a_rebind_does_not_inherit_the_previous_tabs_window() {
+        use super::{NativeTab, page_info_from_tab};
+        use crate::{PageId, WindowId};
+
+        fn native(tab_id: i64, target_id: &str, window: Option<i64>) -> NativeTab {
+            let mut value = json!({
+                "tabId": tab_id,
+                "targetId": target_id,
+                "url": "https://example.com",
+                "title": "Example",
+                "isActive": false,
+                "isLoading": false,
+                "loadProgress": 1.0,
+                "isPinned": false,
+                "isHidden": false
+            });
+            if let Some(window) = window {
+                value["windowId"] = json!(window);
+            }
+            serde_json::from_value(value).expect("a native tab")
+        }
+
+        let prior = page_info_from_tab(PageId(1), native(7, "target-7", Some(3)), None);
+        let rebound = page_info_from_tab(PageId(1), native(9, "target-9", None), Some(&prior));
+        assert_eq!(
+            rebound.window_id, None,
+            "a new tab id must not inherit the old tab's window"
+        );
+        let refreshed = page_info_from_tab(PageId(1), native(7, "target-7", None), Some(&prior));
+        assert_eq!(
+            refreshed.window_id,
+            Some(WindowId(3)),
+            "the same tab keeps its window when the reply omits it"
+        );
+        let moved_tab = page_info_from_tab(PageId(1), native(7, "target-7", Some(8)), Some(&prior));
+        assert_eq!(
+            moved_tab.window_id,
+            Some(WindowId(8)),
+            "a present windowId always wins over the carried one"
+        );
     }
 
     #[tokio::test]
