@@ -209,14 +209,27 @@ mod tests {
             routes.deliver(called()).is_some(),
             "a mirrored subscriber takes a copy, but the broadcast still carries the event"
         );
-        assert_eq!(mirrored.try_recv().expect("the subscriber got its copy").method, CALLED);
+        assert_eq!(
+            mirrored
+                .try_recv()
+                .expect("the subscriber got its copy")
+                .method,
+            CALLED
+        );
         assert_eq!(routes.delivered(CALLED), 1, "the subscriber did take one");
-        assert!(mirrored.try_recv().is_err(), "exactly one copy, never duplicated");
+        assert!(
+            mirrored.try_recv().is_err(),
+            "exactly one copy, never duplicated"
+        );
         drop(mirrored);
         assert!(
             routes.deliver(called()).is_some(),
             "after the mirrored subscriber drops, the broadcast alone carries it"
         );
-        assert_eq!(routes.delivered(CALLED), 1, "no subscriber took the later event");
+        assert_eq!(
+            routes.delivered(CALLED),
+            1,
+            "no subscriber took the later event"
+        );
     }
 }

@@ -362,10 +362,7 @@ impl BrowserSession {
 
     /// See [`crate::connection::CdpConnection::events_targeted_mirrored`].
     #[must_use]
-    pub fn cdp_events_targeted_mirrored(
-        &self,
-        method: &str,
-    ) -> mpsc::UnboundedReceiver<CdpEvent> {
+    pub fn cdp_events_targeted_mirrored(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
         self.connection.events_targeted_mirrored(method)
     }
 
