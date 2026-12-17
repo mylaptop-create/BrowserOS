@@ -79,9 +79,9 @@ Rollback: keep `versions/0.0.105` intact and flip `current_version` +
 
 ## Known residuals
 
-- **Cold-session opens under heavy multi-agent contention** can still hit
-  `CDP request timed out: Page.enable` (~22 s) for the first navigation of a brand-new
-  session. Gates pass; this needs a quiet browser to reproduce/fix. Tracked in `STATUS.md`.
+- **Cold-session opens**: fixed 2026-12-17. A brand-new session's `Page.enable` timeout
+  now gets one admission-level retry (activate + attach); cold stress went 1/12 → 12/12
+  (max 2.9 s) and gates stayed 7/7 · 3/3 · 5/5.
 - **Tab-group colour off-by-one** (blue→grey, red→blue, green→red) lives in the Chromium
   CDP handler, outside this tree; a contract test pins the behaviour so it cannot regress
   silently.

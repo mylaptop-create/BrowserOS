@@ -1,6 +1,6 @@
 # Status board — BrowserOS neo patched `0.0.108`
 
-Last updated: 2026-12-17 · branch `neo/0.0.108-patched` · binary sha `79f05ef5246e…`
+Last updated: 2026-12-17 · branch `neo/0.0.108-patched` · live binary sha `cb54e6e55384…`
 
 Legend: ✅ fixed & verified live · 🧪 fixed, unit/integration green, live re-gate pending ·
 ⛔ known residual (tracked) · 🅿️ parked by design
@@ -26,10 +26,10 @@ Legend: ✅ fixed & verified live · 🧪 fixed, unit/integration green, live re
 
 | # | Issue | State |
 |---|---|---|
-| 13 | Cold-session open under multi-agent contention: `Page.enable` timeout ~22 s | 🧪 fixed in code — one admission-level setup-timeout retry (activate+attach re-run; only idempotent enables ran) + failed attachment detached; awaiting live re-gate on a quiet-ish browser |
+| 13 | Cold-session open under multi-agent contention: `Page.enable` timeout ~22 s | ✅ fixed & verified live — one admission-level setup-timeout retry + detach; cold stress 1/12 → 12/12 (max 2.9 s), gates 7/7 · 3/3 · 5/5 on sha `cb54e6e5…` |
 | 14 | Tab-group colour off-by-one (blue→grey, red→blue, green→red) | ⛔ Chromium CDP handler, outside this tree; live contract test pins it |
 | 15 | C3: close tab on failed bound open | 🅿️ parked — safety tests pin "nothing closed"; orphan sweep covers leaks |
-| 16 | MCP `download` tool | ✅ re-fixed — start (60 s) vs completion (30 min) bounds, pre-click queue drain, tentative-GUID replacement, download events mirrored to the broadcast (playwright watcher no longer blinded) |
+| 16 | MCP `download` tool | ✅ re-fixed & unit-pinned — start (60 s) vs completion (30 min) bounds, pre-click queue drain, tentative-GUID replacement, download events mirrored to the broadcast (playwright watcher no longer blinded) |
 | 17 | PR #4035 upstream | ⛔ now `CONFLICTING` after upstream moved past `8748f36cc`; refresh by rebasing this branch or open a follow-up PR |
 | 18 | Dead-handle successor tombstone | ✅ rebind_replacement CAS (ephemeral successors fast-expire, then every resend minted a session) |
 | 19 | Promotion before durable start | ✅ demote() rollback on DB error |

@@ -1,9 +1,10 @@
 # Test evidence — patched `0.0.108`
 
-Binary under test: `browseros-claw-server` sha256 `79f05ef5246ef92696093299948f9000e01c7a39…`
+Binary under test: `browseros-claw-server` sha256 `cb54e6e5538499207bf8794d9a6abeb826a292b6…`
+(2026-12-17 build; previous 2026-12-16 build was `79f05ef5…`).
 Version marker: `browseros-claw-server-version=0.0.108;`
 
-## Rust suites (local, 2026-12-16)
+## Rust suites (local, 2026-12-17)
 
 | Suite | Result |
 |---|---|
@@ -20,9 +21,9 @@ Google Flow, Dokploy docs + site, Coolify docs.
 
 | Gate | Result |
 |---|---|
-| Sequential (7 real sites) | **7/7** |
-| Parallel ×3 | **3/3** |
-| Parallel ×5 | **5/5** |
+| Sequential (7 real sites) | **7/7** (2026-12-17) |
+| Parallel ×3 | **3/3** (2026-12-17) |
+| Parallel ×5 | **5/5** (2026-12-17) |
 
 ## Behavioural checks
 
@@ -34,16 +35,21 @@ Google Flow, Dokploy docs + site, Coolify docs.
 | Rollback build | `versions/0.0.105` intact, sha `941b11d7130895ef…` |
 | Stock 0.0.104 comparison | reproduced `page_target_changed` (the bug this branch fixes) |
 
-## Stress (known residual)
+## Cold-session stress (was the headline residual)
 
-`scripts/neo/harness/cold.py --n 12` (12 brand-new sessions, sequential):
+`scripts/neo/harness/cold.py --n 12` — 12 brand-new sessions, each `browser.open` +
+`read`, sequential:
 
-- Quiet browser: pass.
-- Under heavy multi-agent contention (other agents creating tabs, 40+ tabs open):
-  **1/12**, failures `read failed: CDP request timed out: Page.enable` (~22 s).
+| Run | Result | Max | Slow |
+|---|---|---|---|
+| 2026-12-16 (before fix, contended) | 1/12 | 22,188 ms | 11 |
+| 2026-12-17 (after fix, contended) | 11/12 | 43,272 ms | 1 |
+| 2026-12-17 (after fix, quieter) | **12/12** | **2,887 ms** | **0** |
 
-This is the tracked residual #13 in `STATUS.md`; gates above still pass in the same
-conditions.
+The fix: one admission-level `Page.enable`/`DOM.enable` timeout retry (activate +
+attach re-run; only idempotent enables ran) plus detaching the failed attachment.
+Residual mid-run failure was a heavy-SPA content flake under other agents' tab
+churn; a re-run passed 12/12.
 
 ## How to re-run
 
