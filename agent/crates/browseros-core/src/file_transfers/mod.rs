@@ -13,7 +13,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounds click -> first accepted download event (and a click whose download never begins).
+/// Completion has its own, much larger allowance: a legitimately slow transfer must not be
+/// reported as a retryable timeout — retrying a timeout is what duplicated downloads.
+const DOWNLOAD_START_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_COMPLETION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CHOOSER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Recoverable file-input selection, scoped internally to one document/session request.
@@ -93,8 +97,10 @@ impl FileTransfers {
         self.enable_downloads().await?;
         // Subscribe after downloads are enabled and before the click — tiny/blob
         // downloads can finish before the click ack — and hold both targeted receivers
-        // for the whole call. Targeted channels are unbounded, unlike the scoped
-        // broadcast relay whose lag can drop Browser.downloadWillBegin.
+        // for the whole call: their unbounded channels drop nothing, unlike the scoped
+        // broadcast relay whose ring can lag. The download pair is subscribed mirrored,
+        // so the connection's broadcast keeps feeding the playwright target watcher and
+        // the scoped relay while these receivers are held.
         let (mut begins, mut progresses) = self.view.download_events();
         let input = self.view.input(page.clone()).await?;
         // A stream that already closed before the click (connection churn while the
@@ -104,15 +110,29 @@ impl FileTransfers {
         if targeted_closed(&mut begins) || targeted_closed(&mut progresses) {
             (begins, progresses) = self.view.download_events();
         }
+        // Drop everything queued before our click. Another tab's or agent's download
+        // (or a page auto-download) would otherwise be read first and pin the call to
+        // the wrong GUID, after which the real events would be ignored.
+        drain_queue(&mut begins);
+        drain_queue(&mut progresses);
+        // Signalled once our download is accepted (owned, or tentatively on an
+        // inconclusive probe). The start bound covers click -> first accepted event;
+        // once started, the larger completion bound applies.
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let notified = accepted.clone();
         let capture = async move {
             let mut guid = None::<String>;
+            // Whether `guid` was proven owned by the pinned session. A tentative GUID
+            // (probe inconclusive after its retry) may be replaced by a later event
+            // this session owns.
+            let mut owned = false;
             let mut begins_open = true;
             let mut progresses_open = true;
             loop {
                 if !begins_open && !progresses_open {
                     // Both targeted streams closed after the click: no event can
                     // arrive on them, and recreating mid-download would lose the
-                    // guid. Park here; the outer DOWNLOAD_TIMEOUT bounds the wait.
+                    // guid. Park here; the outer start deadline bounds the wait.
                     std::future::pending::<()>().await;
                     continue;
                 }
@@ -135,20 +155,42 @@ impl FileTransfers {
                     continue;
                 };
                 match event.method.as_str() {
-                    "Browser.downloadWillBegin" if guid.is_none() => {
+                    "Browser.downloadWillBegin" if !owned => {
                         if let Some(frame) = event.params["frameId"].as_str() {
                             // A click may create the iframe that initiates its
                             // download, so prove ownership live at the event — but
                             // only against the pinned session, never a freshly
-                            // resolved page a target change could swap in.
-                            // Inconclusive (non-Target) failures tentatively accept
-                            // the guid: the Progress filePath plus downloaded_file's
-                            // on-disk check is authoritative. Target errors fail
-                            // fast, as the pinned scope is gone.
-                            match pinned_frame_owns(&pinned_session, frame).await {
+                            // resolved page a target change could swap in. One
+                            // inconclusive (non-Target) probe is retried once.
+                            let mut probe = pinned_frame_owns(&pinned_session, frame).await;
+                            if let Err(error) = &probe
+                                && !matches!(error, CoreError::Target(_))
+                            {
+                                probe = pinned_frame_owns(&pinned_session, frame).await;
+                            }
+                            match probe {
+                                Ok(true) => {
+                                    if let Some(id) = event.params["guid"].as_str() {
+                                        guid = Some(id.to_owned());
+                                        owned = true;
+                                        notified.notify_one();
+                                    }
+                                }
                                 Ok(false) => {}
                                 Err(error @ CoreError::Target(_)) => return Err(error),
-                                _ => guid = event.params["guid"].as_str().map(str::to_owned),
+                                Err(_) => {
+                                    // Still inconclusive after the retry: take the
+                                    // GUID tentatively (the Progress filePath plus
+                                    // downloaded_file's on-disk check is
+                                    // authoritative) only when nothing is bound; a
+                                    // later owned WillBegin replaces it.
+                                    if guid.is_none()
+                                        && let Some(id) = event.params["guid"].as_str()
+                                    {
+                                        guid = Some(id.to_owned());
+                                        notified.notify_one();
+                                    }
+                                }
                             }
                         }
                     }
@@ -180,8 +222,40 @@ impl FileTransfers {
                 result = &mut capture => result,
             }
         };
-        let result = tokio::time::timeout(DOWNLOAD_TIMEOUT, transfer).await
-            .map_err(|_| CoreError::Message("Download timed out after 60000ms; check for a Save As dialog or a blocked download".into()))??;
+        // Poll the transfer against a start deadline that is extended once the download
+        // is known to have begun; a started transfer is then bounded only by the
+        // completion allowance. Completion used to share the 60 s start bound, turning a
+        // slow download into a "timed out" error whose retry clicked again and left the
+        // first transfer canceled in history.
+        let mut transfer = Box::pin(transfer);
+        let deadline = tokio::time::sleep(DOWNLOAD_START_TIMEOUT);
+        tokio::pin!(deadline);
+        let started_signal = accepted.notified();
+        tokio::pin!(started_signal);
+        let mut began = false;
+        let result = loop {
+            tokio::select! {
+                result = &mut transfer => break result,
+                _ = &mut started_signal, if !began => {
+                    began = true;
+                    deadline.as_mut().reset(
+                        tokio::time::Instant::now() + DOWNLOAD_COMPLETION_TIMEOUT,
+                    );
+                }
+                _ = &mut deadline => {
+                    break Err(if began {
+                        CoreError::Message(format!(
+                            "Download did not finish within {}ms after it started",
+                            DOWNLOAD_COMPLETION_TIMEOUT.as_millis()
+                        ))
+                    } else {
+                        CoreError::Message(
+                            "Download timed out after 60000ms; check for a Save As dialog or a blocked download".into(),
+                        )
+                    });
+                }
+            }
+        }?;
         if self.view.page(page.clone()).await?.target_id != pinned_target {
             return Err(crate::TargetError::PageTargetChanged(page).into());
         }
@@ -537,6 +611,12 @@ fn targeted_closed<T>(receiver: &mut mpsc::UnboundedReceiver<T>) -> bool {
         receiver.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
     )
+}
+
+/// Drops everything already queued on a receiver. Only used before the click: after it,
+/// every event may belong to this call.
+fn drain_queue<T>(receiver: &mut mpsc::UnboundedReceiver<T>) {
+    while receiver.try_recv().is_ok() {}
 }
 
 /// Whether `frame` appears in a `Page.getFrameTree` reply's `frameTree` value. Local

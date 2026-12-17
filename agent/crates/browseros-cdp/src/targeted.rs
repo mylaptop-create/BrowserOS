@@ -14,6 +14,12 @@
 //! method has to subscribe here too; filtering the broadcast for it reads nothing. Once every
 //! receiver of the method is dropped, the broadcast carries it again.
 //!
+//! **Mirrored methods are the exception.** A small, infrequent method subscribed through
+//! [`TargetedEvents::subscribe_mirrored`] (the two `Browser.download*` events) delivers an
+//! unbounded lossless copy to its subscribers and still returns the event for the broadcast, so
+//! independent broadcast readers (the playwright target watcher, the scoped relay) are not
+//! blinded while the download tool holds its receiver.
+//!
 //! **Each method counts the events it handed to subscribers.** A reader that numbers what its
 //! receiver took ([`TargetedEvents::subscribe_counted`]) can tell, from the count read after a
 //! command's reply, when it has seen every event of the method that came before that reply.
@@ -25,8 +31,15 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+/// One subscriber of a method and whether the method stays mirrored onto the broadcast.
+#[derive(Debug)]
+struct Subscriber {
+    sender: mpsc::UnboundedSender<CdpEvent>,
+    mirrored: bool,
+}
+
 /// Each method's subscribers, oldest first.
-type Subscribers = HashMap<String, Vec<mpsc::UnboundedSender<CdpEvent>>>;
+type Subscribers = HashMap<String, Vec<Subscriber>>;
 
 /// The subscribers and each method's count of events they took, under one lock, so a counted
 /// subscription and its base come together.
@@ -52,17 +65,36 @@ impl TargetedEvents {
         self.subscribe_counted(method).0
     }
 
+    /// A new subscriber of `method` that also leaves the method on the broadcast while it is
+    /// live. For small, infrequent events whose broadcast readers (the target watcher, the
+    /// scoped relay) must not go blind while a dedicated consumer holds an unbounded copy.
+    #[must_use]
+    pub fn subscribe_mirrored(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+        self.subscribe_counted_with(method, true).0
+    }
+
     /// [`Self::subscribe`], with the count of `method`'s events subscribers took before this
     /// one existed, which it will never receive ([`Self::delivered`]).
     #[must_use]
     pub fn subscribe_counted(&self, method: &str) -> (mpsc::UnboundedReceiver<CdpEvent>, u64) {
+        self.subscribe_counted_with(method, false)
+    }
+
+    fn subscribe_counted_with(
+        &self,
+        method: &str,
+        mirrored: bool,
+    ) -> (mpsc::UnboundedReceiver<CdpEvent>, u64) {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut routes = self.routes();
         let before = routes.delivered.get(method).copied().unwrap_or(0);
         let senders = routes.subscribers.entry(method.to_owned()).or_default();
         // Subscribers that came and went with no event in between would otherwise pile up.
-        senders.retain(|sender| !sender.is_closed());
-        senders.push(tx);
+        senders.retain(|subscriber| !subscriber.sender.is_closed());
+        senders.push(Subscriber {
+            sender: tx,
+            mirrored,
+        });
         (rx, before)
     }
 
@@ -84,19 +116,35 @@ impl TargetedEvents {
         let Some(senders) = subscribers.get_mut(&event.method) else {
             return Some(event);
         };
-        senders.retain(|sender| !sender.is_closed());
-        let Some((last, others)) = senders.split_last() else {
+        senders.retain(|subscriber| !subscriber.sender.is_closed());
+        if senders.is_empty() {
             subscribers.remove(&event.method);
+            return Some(event);
+        }
+        if senders.iter().any(|subscriber| subscriber.mirrored) {
+            // Mirrored methods (download events) deliver a copy to every subscriber and
+            // still return the event for the broadcast, so independent broadcast readers
+            // are not blinded while the dedicated consumer is alive.
+            let mut taken = false;
+            for subscriber in senders.iter() {
+                taken |= subscriber.sender.send(event.clone()).is_ok();
+            }
+            if taken {
+                *delivered.entry(event.method.clone()).or_default() += 1;
+            }
+            return Some(event);
+        }
+        let Some((last, others)) = senders.split_last() else {
             return Some(event);
         };
         let mut taken = false;
-        for sender in others {
-            taken |= sender.send(event.clone()).is_ok();
+        for subscriber in others {
+            taken |= subscriber.sender.send(event.clone()).is_ok();
         }
         let method = event.method.clone();
         // The last subscriber gets the original, so a lone one, such as a screencast, is never
         // handed a copy of a large frame.
-        match last.send(event) {
+        match last.sender.send(event) {
             Ok(()) => {}
             // Its receiver closed after the prune and no other subscriber took the event.
             Err(refused) if !taken => return Some(refused.0),
@@ -151,5 +199,24 @@ mod tests {
         assert!(first.try_recv().is_ok() && first.try_recv().is_ok());
         assert!(second.try_recv().is_ok() && second.try_recv().is_err());
         assert_eq!(routes.delivered("Page.screencastFrame"), 0);
+    }
+
+    #[test]
+    fn tests_that_a_mirrored_subscription_keeps_the_event_on_the_broadcast() {
+        let routes = TargetedEvents::default();
+        let mut mirrored = routes.subscribe_mirrored(CALLED);
+        assert!(
+            routes.deliver(called()).is_some(),
+            "a mirrored subscriber takes a copy, but the broadcast still carries the event"
+        );
+        assert_eq!(mirrored.try_recv().expect("the subscriber got its copy").method, CALLED);
+        assert_eq!(routes.delivered(CALLED), 1, "the subscriber did take one");
+        assert!(mirrored.try_recv().is_err(), "exactly one copy, never duplicated");
+        drop(mirrored);
+        assert!(
+            routes.deliver(called()).is_some(),
+            "after the mirrored subscriber drops, the broadcast alone carries it"
+        );
+        assert_eq!(routes.delivered(CALLED), 1, "no subscriber took the later event");
     }
 }

@@ -19,8 +19,9 @@ impl BrowserView {
     ) {
         (
             self.session
-                .cdp_events_targeted("Browser.downloadWillBegin"),
-            self.session.cdp_events_targeted("Browser.downloadProgress"),
+                .cdp_events_targeted_mirrored("Browser.downloadWillBegin"),
+            self.session
+                .cdp_events_targeted_mirrored("Browser.downloadProgress"),
         )
     }
     pub(super) fn scoped_events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
@@ -102,31 +103,37 @@ impl BrowserView {
                 };
                 // Per-page failures skip that page only: one tab mid-navigation or
                 // mid-attach must neither abort admission for this event nor kill
-                // the relay before the page that owns the frame is reached.
-                let Ok(listing) = self.list_pages().await else {
-                    return Ok(false);
-                };
-                for page in listing.pages {
-                    let Ok(session) = self.page_session(page.page_id.clone()).await else {
+                // the relay before the page that owns the frame is reached. The sweep
+                // runs twice: a transient per-page failure (a page snapshot racing
+                // navigation, a refused getFrameTree) that skipped the owning page on
+                // the first pass is retried, instead of dropping the GUID and with it
+                // every later downloadProgress event for this download.
+                for _attempt in 0..2 {
+                    let Ok(listing) = self.list_pages().await else {
                         continue;
                     };
-                    let Ok(tree) = session
-                        .session
-                        .send_value("Page.getFrameTree", json!({}))
-                        .await
-                    else {
-                        continue;
-                    };
-                    // Remote frames can be absent from getFrameTree. Resolve their DOM owner
-                    // through this same captured page capability before admitting a GUID.
-                    let belongs = contains_frame(&tree["frameTree"], frame)
-                        || self
-                            .frame_session(page.page_id.clone(), crate::FrameId(frame.into()))
+                    for page in listing.pages {
+                        let Ok(session) = self.page_session(page.page_id.clone()).await else {
+                            continue;
+                        };
+                        let Ok(tree) = session
+                            .session
+                            .send_value("Page.getFrameTree", json!({}))
                             .await
-                            .is_ok();
-                    if belongs && let Some(guid) = event.params["guid"].as_str() {
-                        downloads.insert(guid.into());
-                        return Ok(true);
+                        else {
+                            continue;
+                        };
+                        // Remote frames can be absent from getFrameTree. Resolve their DOM owner
+                        // through this same captured page capability before admitting a GUID.
+                        let belongs = contains_frame(&tree["frameTree"], frame)
+                            || self
+                                .frame_session(page.page_id.clone(), crate::FrameId(frame.into()))
+                                .await
+                                .is_ok();
+                        if belongs && let Some(guid) = event.params["guid"].as_str() {
+                            downloads.insert(guid.into());
+                            return Ok(true);
+                        }
                     }
                 }
                 Ok(false)

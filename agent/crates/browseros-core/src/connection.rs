@@ -108,6 +108,14 @@ pub trait CdpConnection: Send + Sync {
     /// through a router it owns, so the channel stays open for as long as the transport lives.
     fn events_targeted(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent>;
 
+    /// [`Self::events_targeted`] for a small, infrequent method that must also keep flowing to
+    /// [`Self::events`] while subscribed (download events stay visible to broadcast readers such
+    /// as the playwright target watcher). Transports without a shared broadcast may treat this
+    /// as [`Self::events_targeted`].
+    fn events_targeted_mirrored(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+        self.events_targeted(method)
+    }
+
     /// How many events [`Self::events`] has carried so far. Read after a reply, it counts every
     /// event that arrived before that reply, so a reader that numbers what it took knows when
     /// it has seen them all. A transport that does not count answers 0, and such a reader never
@@ -223,6 +231,10 @@ impl CdpConnection for CdpClient {
 
     fn events_targeted_counted(&self, method: &str) -> (mpsc::UnboundedReceiver<CdpEvent>, u64) {
         CdpClient::events_targeted_counted(self, method)
+    }
+
+    fn events_targeted_mirrored(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+        CdpClient::events_targeted_mirrored(self, method)
     }
 
     fn events_targeted_delivered(&self, method: &str) -> u64 {

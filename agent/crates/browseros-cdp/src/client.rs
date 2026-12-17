@@ -440,6 +440,12 @@ impl CdpClient {
         self.inner.targeted.subscribe(method)
     }
 
+    /// [`Self::events_targeted`] for a small, infrequent method that must also stay on the
+    /// broadcast while subscribed, so independent broadcast readers are not blinded.
+    pub fn events_targeted_mirrored(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+        self.inner.targeted.subscribe_mirrored(method)
+    }
+
     /// [`Self::events_targeted`], with the count of `method`'s events subscribers took before
     /// it, which it will never receive ([`TargetedEvents::subscribe_counted`]).
     #[must_use]

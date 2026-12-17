@@ -360,6 +360,15 @@ impl BrowserSession {
         self.connection.events_targeted(method)
     }
 
+    /// See [`crate::connection::CdpConnection::events_targeted_mirrored`].
+    #[must_use]
+    pub fn cdp_events_targeted_mirrored(
+        &self,
+        method: &str,
+    ) -> mpsc::UnboundedReceiver<CdpEvent> {
+        self.connection.events_targeted_mirrored(method)
+    }
+
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.connection.is_connected()
@@ -638,6 +647,10 @@ impl CdpConnection for EvictingConnection {
 
     fn events_targeted(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
         self.inner.events_targeted(method)
+    }
+
+    fn events_targeted_mirrored(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+        self.inner.events_targeted_mirrored(method)
     }
 
     fn events_broadcast(&self) -> u64 {

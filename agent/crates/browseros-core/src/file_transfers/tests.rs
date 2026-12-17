@@ -108,6 +108,10 @@ impl CdpConnection for Native {
         self.targeted.subscribe(method)
     }
 
+    fn events_targeted_mirrored(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+        self.targeted.subscribe_mirrored(method)
+    }
+
     fn is_connected(&self) -> bool {
         true
     }
@@ -392,8 +396,9 @@ async fn tests_that_download_events_subscribes_both_download_methods_targeted() 
         session_id: None,
     };
     assert!(
-        native.targeted.deliver(begin).is_none(),
-        "a live targeted subscriber takes the event off the broadcast entirely"
+        native.targeted.deliver(begin).is_some(),
+        "the mirrored download subscription takes a copy and still leaves the event on \
+         the broadcast, so the target watcher is not blinded while a download is awaited"
     );
     let received = begins.try_recv()?;
     assert_eq!(received.method, "Browser.downloadWillBegin");
@@ -408,7 +413,7 @@ async fn tests_that_download_events_subscribes_both_download_methods_targeted() 
         params: json!({"guid": "g-1", "state": "completed", "filePath": "/tmp/g-1.bin"}),
         session_id: None,
     };
-    assert!(native.targeted.deliver(progress).is_none());
+    assert!(native.targeted.deliver(progress).is_some());
     assert_eq!(progresses.try_recv()?.params["state"], "completed");
     Ok(())
 }
