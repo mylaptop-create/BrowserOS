@@ -9,7 +9,7 @@ use crate::{
 use futures_util::future::BoxFuture;
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     future::Future,
     sync::{
         Arc, OnceLock,
@@ -299,8 +299,7 @@ impl Sessions {
             Instant::now(),
         );
         if !persist {
-            self.sessions.write().await.insert(id, session.clone());
-            return Ok(session);
+            return Ok(self.publish_minted(id, session).await);
         }
         let audit_result = self
             .audit_log
@@ -326,12 +325,45 @@ impl Sessions {
             self.reserved_keys.lock().await.remove(session.convo_id());
             return Err(error);
         }
-        self.sessions.write().await.insert(id, session.clone());
-        self.analytics.capture(
-            events::AGENT_SESSION_STARTED,
-            json!({ "client_name": session.client_name() }),
-        );
-        Ok(session)
+        let published = self.publish_minted(id, session.clone()).await;
+        // Only a mint that actually became the live session announces its start; one that
+        // yielded to a session already holding the id never becomes visible, and its start
+        // row joins that live session's task because both are keyed by the same id.
+        if Arc::ptr_eq(&published, &session) {
+            self.analytics.capture(
+                events::AGENT_SESSION_STARTED,
+                json!({ "client_name": session.client_name() }),
+            );
+        }
+        Ok(published)
+    }
+
+    /// Publishes a freshly minted session under its id, unless that id is already live.
+    ///
+    /// A plain insert silently replaces the session callers may already be holding: it
+    /// vanishes from every lookup while its conversation keeps claiming tabs and its
+    /// dispatches keep arriving under an id nothing can resolve, so no sweep can ever reap
+    /// it. The id already names a live session, and that one is the right answer; the
+    /// discarded mint gives back the conversation label it reserved.
+    async fn publish_minted(&self, id: SessionId, session: Arc<Session>) -> Arc<Session> {
+        let existing = {
+            let mut live = self.sessions.write().await;
+            match live.entry(id.clone()) {
+                Entry::Occupied(existing) => Some(existing.get().clone()),
+                Entry::Vacant(slot) => {
+                    slot.insert(session.clone());
+                    None
+                }
+            }
+        };
+        match existing {
+            Some(existing) => {
+                warn!(session_id = %id, "mint reused a live session id");
+                self.reserved_keys.lock().await.remove(session.convo_id());
+                existing
+            }
+            None => session,
+        }
     }
 
     pub async fn insert_for_testing(&self, session: Arc<Session>) {
@@ -722,6 +754,12 @@ impl Sessions {
             })
             .map(|(id, _, _)| id.as_str().to_string())
             .collect();
+        // A claim is queued, not written, when a tab opens, so the ledger can be behind the
+        // ownership snapshot this sweep is about to consult. Without this barrier a session
+        // that had just claimed a tab reads as tabful in neither place and is fast-expired
+        // out from under the tab it owns; the queue is FIFO, so waiting here covers every
+        // claim enqueued before this point and nothing later.
+        self.session_tabs.drain_writes().await;
         let ledger_tabful: HashSet<String> = match self
             .session_tabs
             .list_open_session_tabs(&candidate_ids)
@@ -1190,6 +1228,102 @@ mod tests {
         Ok(())
     }
 
+    /// A tab claim is queued when it is recorded, not written, so the durable ledger can sit
+    /// behind the ownership snapshot the sweep just read. Reading it without draining let a
+    /// session that had only just claimed its first tab look empty in both places and be
+    /// fast-expired out from under the tab it owns.
+    #[tokio::test]
+    async fn sweep_sees_a_tab_whose_claim_is_still_queued() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new(
+            audit_log,
+            session_tabs.clone(),
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        let session = test_session("queued-tab");
+        registry.insert_for_testing(session.clone()).await;
+        // Queued and deliberately left undrained: the sweep must not read past this write.
+        session_tabs.enqueue_claim_tab_for_session(
+            31,
+            None,
+            session.id().as_str().to_string(),
+            "a1".to_string(),
+            1,
+        );
+        // Resume before the sweep writes to SQLite; its worker runs on wall time.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::time::resume();
+        assert_eq!(registry.sweep_idle().await?, 0);
+        assert!(registry.contains(session.id()).await);
+        assert_eq!(registry.count().await, 1);
+        Ok(())
+    }
+
+    /// A second mint under a live id must not publish over the session callers may already
+    /// be holding: that session would vanish from every lookup while its conversation kept
+    /// claiming tabs and its dispatches arrived under an id nothing could reap.
+    #[tokio::test]
+    async fn a_second_mint_of_a_live_id_returns_the_session_that_owns_it() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new(
+            audit_log,
+            session_tabs,
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        let mut expected_live = 0;
+        for (id, persist) in [
+            ("minted-twice-ephemeral", false),
+            ("minted-twice-task", true),
+        ] {
+            expected_live += 1;
+            let id = SessionId::new(id);
+            let client = || ClientInfo {
+                name: "Codex".to_string(),
+                version: "1.0".to_string(),
+                title: None,
+            };
+            let first = registry
+                .mint_with_id(
+                    id.clone(),
+                    test_identity("first-mint"),
+                    client(),
+                    None,
+                    persist,
+                )
+                .await?;
+            let second = registry
+                .mint_with_id(
+                    id.clone(),
+                    test_identity("second-mint"),
+                    client(),
+                    None,
+                    persist,
+                )
+                .await?;
+            assert_eq!(second.id(), &id);
+            assert!(
+                Arc::ptr_eq(&second, &first),
+                "the mint that owns the id is returned, not a replacement"
+            );
+            let live = registry
+                .lookup(&id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("the owning session must stay live"))?;
+            assert!(Arc::ptr_eq(&live, &first));
+            assert_eq!(registry.count().await, expected_live);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn sweep_does_not_fast_expire_a_pageless_session_with_an_active_dispatch()
     -> anyhow::Result<()> {
@@ -1231,6 +1365,13 @@ mod tests {
             "Codex".to_string(),
             Instant::now(),
         )
+    }
+
+    fn test_identity(label: &str) -> ClientIdentity {
+        ClientIdentity::Ephemeral {
+            slug: "a1".to_string(),
+            label: label.to_string(),
+        }
     }
 
     /// A tombstone is a hint for an agent still holding a dead handle, not a permanent

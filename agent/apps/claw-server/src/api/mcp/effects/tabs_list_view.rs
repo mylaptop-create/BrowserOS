@@ -32,13 +32,33 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
             "page",
         )
         .await;
+        // An empty view keeps the listing tool's own wording. It is the only party that
+        // knows how many tabs its scoped view withheld — it says "(no pages in scope; 3
+        // open outside scope)" instead of "(no open pages)" — and a substitute written
+        // here cannot know that count, so it used to overwrite the count exactly when it
+        // was the whole answer.
+        let content = if annotated.is_empty() {
+            empty_listing_content(&context.result)
+        } else {
+            vec![ContentBlock::text(render_tabs(&annotated))]
+        };
         Ok(Some(ToolResult {
-            content: vec![ContentBlock::text(render_tabs(&annotated))],
+            content,
             structured_content: Some(json!({ "pages": annotated })),
             is_error: false,
             audit_hints: None,
         }))
     })
+}
+
+/// The wording the listing tool chose for a view with no pages. A result that carried no
+/// text at all still needs a sentence, and "(no open pages)" is the same one the tool uses
+/// when nothing is hidden.
+fn empty_listing_content(result: &ToolResult) -> Vec<ContentBlock> {
+    if result.content.iter().any(|block| block.as_text().is_some()) {
+        return result.content.clone();
+    }
+    vec![ContentBlock::text("(no open pages)")]
 }
 
 /// Tags each page with its ownership bucket ("mine" / "user" / "other-agent"),
@@ -557,7 +577,12 @@ mod tests {
     async fn empty_tabs_list_keeps_the_ts_empty_state() -> anyhow::Result<()> {
         let call =
             crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
-        let result = ToolResult::text("all tabs", Some(json!({ "pages": [] })));
+        let result = ToolResult {
+            content: Vec::new(),
+            structured_content: Some(json!({ "pages": [] })),
+            is_error: false,
+            audit_hints: None,
+        };
         let annotated = apply(ToolEffectContext {
             call: &call,
             result: &result,
@@ -569,6 +594,35 @@ mod tests {
         assert_eq!(
             annotated.content,
             vec![ContentBlock::text("(no open pages)")]
+        );
+        assert_eq!(annotated.structured_content, Some(json!({ "pages": [] })));
+        Ok(())
+    }
+
+    /// A view with no pages is not proof that there are no tabs: a scoped profile listing
+    /// says how many it withheld. The effect rewrote every empty view as "(no open pages)",
+    /// which threw that count away exactly when it was the only answer the agent had.
+    #[tokio::test]
+    async fn an_empty_view_keeps_the_hidden_count_the_listing_reported() -> anyhow::Result<()> {
+        let call =
+            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+        let result = ToolResult::text(
+            "(no pages in scope; 3 open outside scope)",
+            Some(json!({ "pages": [] })),
+        );
+        let annotated = apply(ToolEffectContext {
+            call: &call,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await?
+        .unwrap_or(result);
+        assert_eq!(
+            annotated.content,
+            vec![ContentBlock::text(
+                "(no pages in scope; 3 open outside scope)"
+            )]
         );
         assert_eq!(annotated.structured_content, Some(json!({ "pages": [] })));
         Ok(())

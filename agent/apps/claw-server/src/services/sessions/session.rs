@@ -41,6 +41,24 @@ pub struct Session {
     operator_stop_requested: AtomicBool,
     task_declared: AtomicBool,
     pursue_handed_back: AtomicBool,
+    /// The summary `name_session` declared while this session was still ephemeral.
+    ///
+    /// It moves with the session rather than with the connection that declared it: the
+    /// modern stateless path builds a fresh service, and so a fresh lifecycle, for every
+    /// request, so a summary parked on that connection would be gone before the session
+    /// became a task. It is stored on the session itself, taken by the promotion that
+    /// creates the task row.
+    pending_task_summary: std::sync::Mutex<Option<String>>,
+    /// Until when this session waits on a human-help answer.
+    ///
+    /// The help registry is the authority on requests, but it lives on `AppState` and the
+    /// cockpit query is built without it. The session carries the one fact that query
+    /// cannot otherwise see: a task blocked on a person has to stay listed even with no
+    /// tab of its own, or the card, banner and takeover bar disappear exactly when they
+    /// are needed. The deadline is the registry's own cap, so a snapshot cannot keep a
+    /// stale card alive past the point the request expires, even when its agent never
+    /// waits again.
+    help_waiting_until: std::sync::Mutex<Option<Instant>>,
     cancel: CancellationToken,
     last_activity: Mutex<Instant>,
 }
@@ -103,6 +121,8 @@ impl Session {
             operator_stop_requested: AtomicBool::new(false),
             task_declared: AtomicBool::new(false),
             pursue_handed_back: AtomicBool::new(false),
+            pending_task_summary: std::sync::Mutex::new(None),
+            help_waiting_until: std::sync::Mutex::new(None),
             cancel: CancellationToken::new(),
             last_activity: Mutex::new(now),
         })
@@ -280,6 +300,65 @@ impl Session {
         self.pursue_handed_back.store(true, Ordering::Release);
     }
 
+    /// Keeps the summary a task declared before it had a row of its own.
+    ///
+    /// A probe names its task and states why; the session is still ephemeral then, so
+    /// there is nothing to write the summary to. The promotion that creates the task
+    /// row takes it from here. Last write wins, as with a rename.
+    pub fn set_pending_task_summary(&self, summary: String) {
+        *self
+            .pending_task_summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(summary);
+    }
+
+    /// The summary waiting to be written onto a task row, if any.
+    #[must_use]
+    pub fn pending_task_summary(&self) -> Option<String> {
+        self.pending_task_summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Takes the pending summary, so a promotion writes it exactly once.
+    pub fn take_pending_task_summary(&self) -> Option<String> {
+        self.pending_task_summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// Marks this session as waiting on a human for the next `window`, the registry's
+    /// own cap. Refreshed by every request and wait on the session, so a long hand-over
+    /// stays visible while the registry keeps the request open.
+    pub fn mark_help_waiting(&self, window: Duration) {
+        *self
+            .help_waiting_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now() + window);
+    }
+
+    /// Ends the help wait: the request was resolved, cancelled or expired, so a pageless
+    /// session no longer has a reason to stay in the cockpit.
+    pub fn clear_help_waiting(&self) {
+        *self
+            .help_waiting_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Whether a human-help request owned by this session is still expected to be
+    /// waiting. Expires on its own, so a connection that never returns cannot pin a
+    /// stale card in the cockpit.
+    #[must_use]
+    pub fn is_help_waiting(&self) -> bool {
+        self.help_waiting_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     /// Keeps Stop-owned calls active until their effects finish and audit reconciliation is queued.
     pub async fn begin_finish_dispatch(&self, dispatch_id: &DispatchId) -> bool {
         let drained = {
@@ -415,6 +494,44 @@ mod tests {
         assert!(session.try_mark_task_declared());
         assert!(!session.try_mark_task_declared());
         assert!(!session.try_mark_task_declared());
+    }
+
+    /// A summary declared before the task row exists waits on the session, and a promotion
+    /// that writes it takes it, so a second promotion cannot write it again.
+    #[test]
+    fn the_pending_task_summary_waits_on_the_session_until_it_is_taken() {
+        let session = test_session("session-summary");
+        assert_eq!(session.pending_task_summary(), None);
+        session.set_pending_task_summary("compare release notes".to_string());
+        assert_eq!(
+            session.pending_task_summary().as_deref(),
+            Some("compare release notes")
+        );
+        assert_eq!(
+            session.take_pending_task_summary().as_deref(),
+            Some("compare release notes")
+        );
+        assert_eq!(session.pending_task_summary(), None);
+        assert_eq!(session.take_pending_task_summary(), None);
+    }
+
+    /// A help wait keeps a pageless session visible, but only for its window: nobody waiting
+    /// on the request again must not pin a card in the cockpit forever.
+    #[tokio::test]
+    async fn a_help_wait_is_bounded_and_cleared_when_it_ends() {
+        let session = test_session("session-help");
+        assert!(!session.is_help_waiting());
+        session.mark_help_waiting(std::time::Duration::from_secs(60));
+        assert!(session.is_help_waiting());
+        session.clear_help_waiting();
+        assert!(!session.is_help_waiting());
+
+        session.mark_help_waiting(std::time::Duration::from_millis(1));
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(
+            !session.is_help_waiting(),
+            "the deadline stands in for a request that expired"
+        );
     }
 
     #[tokio::test]

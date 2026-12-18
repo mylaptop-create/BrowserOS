@@ -111,6 +111,15 @@ impl CockpitQuery {
         filters: &LiveSessionFilters,
     ) -> AppResult<Vec<LiveSessionProjection>> {
         let sessions = self.sessions.snapshot().await;
+        // A task blocked on a person stays in the cockpit even when it has no tab to show;
+        // read that off the sessions themselves here, before filters and before a browser
+        // snapshot decides which of them hold a tab. The http layer applies the same
+        // exemption from the help registry for a browser it could reach.
+        let help_waiting = sessions
+            .iter()
+            .filter(|session| session.is_help_waiting())
+            .map(|session| session.id().as_str().to_string())
+            .collect::<HashSet<_>>();
         let profiles = self.profiles.list_profiles().await?;
         let mut projected = Vec::with_capacity(sessions.len());
 
@@ -157,7 +166,11 @@ impl CockpitQuery {
             .await?;
         let Some(pages) = self.current_pages().await else {
             // No snapshot to reconcile against: keep only sessions still connected
-            // with an open ownership row, and drop truly pageless ones.
+            // with an open ownership row, and drop truly pageless ones. A session
+            // waiting on a human is not "truly pageless": it was deliberately
+            // left without a projection so the person gets the card and takeover
+            // bar back, so it survives on that exemption instead of disappearing
+            // from the cockpit exactly when it is needed.
             let connected = self.connected_session_ids().await;
             let owned_session_ids = ownership
                 .iter()
@@ -167,7 +180,8 @@ impl CockpitQuery {
                 .into_iter()
                 .filter(|projected| {
                     connected.contains(&projected.task.session_id)
-                        && owned_session_ids.contains(projected.task.session_id.as_str())
+                        && (owned_session_ids.contains(projected.task.session_id.as_str())
+                            || help_waiting.contains(&projected.task.session_id))
                 })
                 .map(|mut projected| {
                     projected.live.browser_unavailable = true;
@@ -371,5 +385,120 @@ mod tests {
     #[test]
     fn constructor_accepts_explicit_dependencies() {
         let _constructor = assemble_query;
+    }
+
+    /// The degraded branch keeps only sessions with an open ownership row, because it has
+    /// no snapshot to prove a tab is live. A task waiting on a person must not fall out with
+    /// them: it is pageless precisely because its page was handed to the person, and dropping
+    /// it takes away the card, banner and takeover bar they need to hand it back.
+    #[tokio::test]
+    async fn degraded_snapshot_keeps_a_help_waiting_pageless_session() -> anyhow::Result<()> {
+        use crate::{
+            db::audit_log::{RecordToolDispatchInput, bounded_args_json, result_meta},
+            ids::DispatchId,
+            services::browser::TabRegistry,
+            storage::JsonStore,
+        };
+        use serde_json::json;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir()?;
+        let database = crate::db::Database::open(dir.path().join("cockpit.sqlite")).await?;
+        let audit_log = Arc::new(AuditLog::new(database.clone()));
+        let session_tabs = Arc::new(SessionTabLedger::new(database));
+        let sessions = Sessions::new(
+            audit_log.clone(),
+            session_tabs.clone(),
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(60),
+        );
+        let profiles = Arc::new(ProfileService::new(JsonStore::new(
+            dir.path().join("store"),
+        )));
+        // Never started, so there is no browser session: this is the degraded branch.
+        let browser = BrowserService::new(
+            0,
+            sessions.ownership(),
+            TabRegistry::new(session_tabs.clone(), sessions.ownership()),
+            browseros_core::NativeCapabilities::from_browseros_version(None),
+        );
+        let activity = Arc::new(TabActivityService::default());
+
+        let waiting = session("waiting-on-human");
+        let quiet = session("quiet-pageless");
+        for live in [&waiting, &quiet] {
+            sessions.insert_for_testing(live.clone()).await;
+            audit_log
+                .record_session_start(
+                    live.id().as_str(),
+                    live.convo_id().as_str(),
+                    live.agent().slug(),
+                    live.agent().label(),
+                    live.client_name(),
+                    live.client_version(),
+                )
+                .await?;
+            audit_log
+                .record_tool_dispatch(RecordToolDispatchInput {
+                    agent_id: live.convo_id().as_str().to_string(),
+                    slug: live.agent().slug().to_string(),
+                    agent_label: live.agent().label().to_string(),
+                    session_id: live.id().as_str().to_string(),
+                    tool_name: "snapshot".to_string(),
+                    page_id: None,
+                    tab_id: None,
+                    target_id: None,
+                    url: None,
+                    title: None,
+                    args_json: bounded_args_json(&json!({})),
+                    result_meta: result_meta(false, false, &json!({}), 0),
+                    duration_ms: 1,
+                    dispatch_id: DispatchId::new(),
+                    created_at: None,
+                    parent_dispatch_id: None,
+                    tool_input_token_estimate: 0,
+                    tool_output_token_estimate: 0,
+                    token_estimator_version: 1,
+                })
+                .await?;
+        }
+        waiting.mark_help_waiting(Duration::from_secs(60));
+
+        let query = assemble_query(
+            sessions,
+            profiles,
+            audit_log,
+            session_tabs,
+            browser,
+            activity,
+        );
+        let listed = query.list(&LiveSessionFilters::default()).await?;
+        assert_eq!(
+            listed
+                .iter()
+                .map(|projection| projection.task.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["waiting-on-human"],
+            "only the session blocked on a person survives a snapshot it cannot be seen in"
+        );
+        let only = &listed[0];
+        assert!(only.live.browser_unavailable);
+        assert!(only.live.browser_tabs.is_empty());
+        Ok(())
+    }
+
+    fn session(id: &str) -> Arc<Session> {
+        Session::new(
+            crate::ids::SessionId::new(id),
+            crate::identity::ClientIdentity::Ephemeral {
+                slug: "codex".to_string(),
+                label: "Codex".to_string(),
+            },
+            crate::identity::ConversationIdentity::new("codex", id.to_string()),
+            "Codex".to_string(),
+            tokio::time::Instant::now(),
+        )
     }
 }

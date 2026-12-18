@@ -159,8 +159,13 @@ struct ServiceLifecycle {
     /// gives the agent something to report; refusing it forever wedges the connection until
     /// the client reconnects, which is not a recovery path any agent knows to take.
     stop_reported: bool,
-    /// Summary declared while the legacy session was still ephemeral, flushed
-    /// onto its task row when a real tool call promotes the session.
+    /// Summary declared while the session was still ephemeral, flushed onto the task row
+    /// once a real tool call promotes the session.
+    ///
+    /// The session holds its own copy, because a stateless request gets a fresh service
+    /// and so a fresh lifecycle on every call. This copy only matters to a legacy
+    /// connection, which keeps one service for its whole transport: it is what carries a
+    /// summary to a successor when the session that declared it was reaped first.
     pending_task_summary: Option<String>,
 }
 
@@ -441,11 +446,17 @@ impl ClawMcpService {
             }
         }
         // While ephemeral there is no task row for the summary write below to
-        // land on, so keep the declared summary pending for promotion to flush.
+        // land on, so keep the declared summary for the promotion that creates
+        // the row to flush. It goes on the session, because the modern stateless
+        // path serves every request with a fresh service whose lifecycle is gone
+        // before the session becomes a task; the connection keeps a copy too, so
+        // a legacy transport still carries the summary into a successor minted
+        // after the session that declared it was reaped.
         if let Some(clean) = scrubbed_summary.as_deref()
             && !clean.is_empty()
             && started.session.is_ephemeral()
         {
+            started.session.set_pending_task_summary(clean.to_string());
             self.lifecycle.lock().await.pending_task_summary = Some(clean.to_string());
         }
         if let Some(clean) = scrubbed_summary.as_deref()
@@ -760,6 +771,13 @@ impl ClawMcpService {
                 self.help_audit(started),
             )
             .await;
+        // A task blocked on the person has to stay in the cockpit even when it holds no
+        // tab of its own, or the card, banner and takeover bar vanish exactly when they
+        // are needed. The session carries that fact; its wait below refines it to the
+        // registry's own cap.
+        started
+            .session
+            .mark_help_waiting(self.state.help.max_wait());
         // The extension's takeover bar owns the page while the person helps.
         self.state.page_hold.quiet(&named.page).await;
         self.run_help_wait(started, &entry, raw_args, request_ct)
@@ -891,6 +909,25 @@ impl ClawMcpService {
             }
             result = self.state.help.wait_chunk(entry, chunk, &request_ct) => result,
         };
+        // The cockpit query only sees a browser snapshot and the tab ledger, so a task
+        // waiting on a person is pageless as far as it can tell. The session carries the
+        // exemption, and it ends when the request does: an interrupted wait keeps the
+        // request, so it keeps the exemption, and the next call reattaches.
+        match &outcome {
+            HelpWaitOutcome::Waiting { elapsed_seconds } => {
+                started
+                    .session
+                    .mark_help_waiting(self.state.help.max_wait().saturating_sub(
+                        std::time::Duration::from_secs(
+                            u64::try_from(*elapsed_seconds).unwrap_or(0),
+                        ),
+                    ))
+            }
+            HelpWaitOutcome::Interrupted => {}
+            HelpWaitOutcome::Resolved { .. }
+            | HelpWaitOutcome::Cancelled
+            | HelpWaitOutcome::TimedOut => started.session.clear_help_waiting(),
+        }
         let result = help_wait_result(entry.request_id(), outcome);
         let mut result = finish_local_dispatch(started.session.as_ref(), &dispatch_id, result)
             .await
@@ -1067,16 +1104,25 @@ impl ClawMcpService {
         Ok(started)
     }
 
-    /// Flushes a summary declared by `name_session` while this legacy session
-    /// was still ephemeral. Its task row did not exist then, so the write at
-    /// declare time reached only the search index; once promotion creates the
-    /// row, this stores the summary on it. A still-ephemeral session keeps it
-    /// pending, and a failed write keeps it for the next call.
+    /// Flushes a summary declared by `name_session` while the session was still
+    /// ephemeral. Its task row did not exist then, so the write at declare time
+    /// reached only the search index; once promotion creates the row, this stores
+    /// the summary on it. A still-ephemeral session keeps it pending, and a failed
+    /// write keeps it for the next call.
+    ///
+    /// Two places can hold it. The session itself always does, which is what the
+    /// stateless path has left when every request arrived with its own service. The
+    /// connection's copy is the fallback for a legacy transport whose declaring session
+    /// was reaped before the next call, which is why the caller passes it in.
     async fn flush_pending_task_summary(&self, pending: &mut Option<String>, session: &Session) {
-        let Some(summary) = pending.take() else {
+        let Some(summary) = session
+            .take_pending_task_summary()
+            .or_else(|| pending.take())
+        else {
             return;
         };
         if session.is_ephemeral() {
+            session.set_pending_task_summary(summary.clone());
             *pending = Some(summary);
             return;
         }
@@ -1087,6 +1133,7 @@ impl ClawMcpService {
             .await
         {
             warn!(error = %error, "failed to flush declared task summary on promotion");
+            session.set_pending_task_summary(summary.clone());
             *pending = Some(summary);
         }
     }
@@ -1169,7 +1216,33 @@ impl ClawMcpService {
         Ok(())
     }
 
+    /// Resolves the caller's session on the modern stateless path and then flushes any
+    /// summary declared while that session was still ephemeral.
+    ///
+    /// The flush belongs here rather than at the tool that declared it: a stateless call
+    /// gets a service of its own, so the only place that survives to the next request is
+    /// the session. `name_session` is itself a handle-less probe that leaves the session
+    /// ephemeral, so the summary can only land on the task row once a later call promotes
+    /// it — which is exactly the resolution below.
     async fn resolve_modern_session_with_intent(
+        &self,
+        provided: Option<SessionId>,
+        declared: Option<ClientInfo>,
+        client: Option<ClientInfo>,
+        start: HandlelessStart,
+    ) -> Result<(StartedSession, SessionId), McpError> {
+        let resolved = self
+            .resolve_modern_session_handle(provided, declared, client, start)
+            .await?;
+        // A stateless service lives for this one request, so the connection has no copy to
+        // consult: the session is the only thing that outlives the call that declared it.
+        let mut carried = None;
+        self.flush_pending_task_summary(&mut carried, &resolved.0.session)
+            .await;
+        Ok(resolved)
+    }
+
+    async fn resolve_modern_session_handle(
         &self,
         provided: Option<SessionId>,
         declared: Option<ClientInfo>,
@@ -1351,6 +1424,17 @@ impl ClawMcpService {
             .await
             .filter(|latest| latest != successor.id())
             .unwrap_or_else(|| retired.clone());
+        // A summary declared while the session was ephemeral belongs to the task, so it
+        // follows the task into its successor. Without this, a probe that named itself and
+        // then ended would leave the summary behind on a session nothing resolves to, and
+        // the successor's promotion would write the task row without it.
+        if let Some(previous) = self.state.sessions.lookup(&latest).await
+            && let Some(summary) = previous.pending_task_summary()
+            && successor.pending_task_summary().is_none()
+        {
+            previous.take_pending_task_summary();
+            successor.set_pending_task_summary(summary);
+        }
         self.inherit_target(retired, successor.id()).await?;
         self.state.sessions.hand_over(&latest, successor).await;
         Ok(())
@@ -3005,6 +3089,63 @@ mod tests {
             }
         }
         running.cancel().await?;
+        Ok(())
+    }
+
+    /// A stateless `name_session` declares its summary while the session is still an
+    /// ephemeral probe, so there is no task row to write it to. Every stateless request
+    /// gets a service of its own, so the summary has to wait on the session itself: a later
+    /// call that promotes it must find it and write it onto the row that now exists.
+    #[tokio::test]
+    async fn a_summary_declared_before_promotion_reaches_the_stateless_task_row()
+    -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::tool_call;
+        let call = tool_call("tabs", json!({})).await?;
+        let service = ClawMcpService::new(call.state.clone());
+        // Naming is a handle-less probe, so it mints an ephemeral session with no row.
+        let (probe, handle) = service
+            .resolve_modern_session_with_intent(None, None, None, HandlelessStart::Ephemeral)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert!(probe.session.is_ephemeral());
+        let named = service
+            .call_name_session(
+                &probe,
+                &json!({
+                    "name": "compare-release-notes",
+                    "summary": "compare the release notes",
+                    "category": "research"
+                }),
+            )
+            .await;
+        assert_ne!(named.is_error, Some(true), "{named:?}");
+        assert_eq!(
+            probe.session.pending_task_summary().as_deref(),
+            Some("compare the release notes"),
+            "the summary waits on the session, not on this request's service"
+        );
+
+        // A fresh service serves the next request, which is what the stateless path does.
+        let service = ClawMcpService::new(call.state.clone());
+        let (started, _) = service
+            .resolve_modern_session(Some(handle.clone()), None, None)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert!(!started.session.is_ephemeral(), "a task opener promotes it");
+        let stored = call
+            .state
+            .audit_log
+            .get_task_summary(handle.as_str())
+            .await?;
+        assert_eq!(
+            stored.and_then(|task| task.task_summary).as_deref(),
+            Some("compare the release notes")
+        );
+        assert_eq!(
+            started.session.pending_task_summary(),
+            None,
+            "a promotion writes the summary exactly once"
+        );
         Ok(())
     }
 
