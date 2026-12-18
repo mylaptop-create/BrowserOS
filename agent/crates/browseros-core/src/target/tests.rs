@@ -955,7 +955,10 @@ async fn normal_window_projection_preserves_global_inventory_and_raw_sidecar() -
     let scoped = view(native, None).await;
     let listing = scoped.list_pages().await?;
     assert_eq!(listing.pages.len(), 2);
-    assert_eq!(listing.hidden, 2);
+    // The two tabs left out are another profile's (sales) and this profile's popup, not tabs
+    // this caller's own scope would show in another window: counting them leaked the other
+    // profile's tab total into this scope's "open outside scope" number.
+    assert_eq!(listing.hidden, 0);
     assert_eq!(listing.live_page_ids.len(), 4);
     assert_eq!(
         scoped.session.pages.known_page_ids().await,
@@ -982,6 +985,53 @@ async fn normal_window_projection_preserves_global_inventory_and_raw_sidecar() -
     );
     Ok(())
 }
+
+/// The hidden count is this caller's own inventory, never a browser-wide total. The raw
+/// reconciliation inventory legitimately holds every profile's tabs, so counting the pages a
+/// projection dropped reported other tasks' and other profiles' tab totals to a caller that
+/// cannot see them. Only the caller's own eligible windows may contribute.
+#[tokio::test]
+async fn hidden_count_stays_within_the_callers_own_profile_and_windows() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let listing = scoped.list_pages().await?;
+    assert_eq!(listing.pages.len(), 2);
+    // Tab 4 is the sales profile's and tab 3 sits in this profile's popup window: neither is
+    // one of this caller's tabs that a wider view of its scope would show.
+    assert_eq!(listing.hidden, 0, "{:?}", listing.pages);
+    // The reverse direction: a caller in the sales profile must not inherit eng's two tabs.
+    let mut sales_binding = binding(None);
+    sales_binding.intent.browser_profile_id = BrowserProfileId("sales".into());
+    sales_binding.intent.directory = "directory-sales".into();
+    sales_binding.intent.name = "sales".into();
+    let sales = BrowserView::capture(
+        BrowserSession::new_with_native(
+            native.clone(),
+            crate::BrowserSessionHooks::default(),
+            current_native(),
+        ),
+        Some(sales_binding),
+        None,
+    )
+    .await;
+    let listing = sales.list_pages().await?;
+    assert_eq!(listing.pages.len(), 1);
+    assert_eq!(listing.hidden, 0, "{:?}", listing.pages);
+    // A pin does hide a genuine other window of the same profile, and that still counts —
+    // the sales tab next to it does not.
+    let pinned = view(
+        native,
+        Some(WindowSelection::Pinned {
+            window_id: WindowId(11),
+        }),
+    )
+    .await;
+    let listing = pinned.list_pages().await?;
+    assert_eq!(listing.pages.len(), 1);
+    assert_eq!(listing.hidden, 1, "{:?}", listing.pages);
+    Ok(())
+}
+
 #[tokio::test]
 async fn focus_and_working_window_are_placement_while_pin_is_restriction() -> TestResult {
     let native = Native::new();

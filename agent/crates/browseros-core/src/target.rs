@@ -82,6 +82,10 @@ pub struct PageListing {
     pub pages: Vec<PageInfo>,
     /// Complete inventory after global reconciliation, including pages hidden by this view.
     pub live_page_ids: BTreeSet<PageId>,
+    /// How many of this caller's own tabs the projection withholds: pages of the captured
+    /// profile/context sitting in an eligible window the pin excludes. It never counts another
+    /// profile's or another task's pages, and is 0 for an unbound view, so it is only ever a
+    /// statement about the caller's own windows.
     pub hidden: usize,
 }
 /// Synchronous admission hook used before and after native attachment. Implementations must
@@ -207,12 +211,15 @@ impl CapturedScope {
         eligible(window, &self.profile)
             && self.pin().is_none_or(|pin| pin.0 == window.info.window_id)
     }
-    fn page_matches(&self, page: &PageInfo, windows: &[NativeWindow]) -> bool {
+    /// Whether this page belongs to the captured profile/context at all. This is the part of
+    /// admission a window placement cannot widen or narrow: another profile's or another
+    /// task's page fails it, so listings and counts built on it stay within one scope.
+    fn page_in_profile(&self, page: &PageInfo) -> bool {
         // Absent meta passes; present-but-different fails — on EITHER side. The
         // captured scope may itself carry no context id (Default capture), in
         // which case a page presenting one must not be filtered out: the
-        // eligible-window conjunct below still proves profile (and context
-        // whenever the profile reports one).
+        // eligible-window conjunct in `page_matches` still proves profile (and
+        // context whenever the profile reports one).
         !crate::connection::EXCLUDED_URL_PREFIXES
             .iter()
             .any(|prefix| page.url.starts_with(prefix))
@@ -225,10 +232,28 @@ impl CapturedScope {
                     .as_ref()
                     .is_none_or(|scope_context| scope_context == context)
             })
+    }
+    fn page_matches(&self, page: &PageInfo, windows: &[NativeWindow]) -> bool {
+        self.page_in_profile(page)
             && page.window_id.is_some_and(|id| {
                 windows
                     .iter()
                     .any(|window| window.info.window_id == id.0 && self.window_matches(window))
+            })
+    }
+    /// Whether this page is one of the caller's OWN tabs that the projection withholds: same
+    /// profile/context, in an eligible window — one a wider (unpinned) view of this scope would
+    /// show — that the pin excludes. Counting anything else as hidden (another profile's tabs,
+    /// a popup, the raw browser-wide inventory) would tell this caller how many tabs other
+    /// tasks or profiles have open.
+    fn hidden_in_other_windows(&self, page: &PageInfo, windows: &[NativeWindow]) -> bool {
+        self.page_in_profile(page)
+            && page.window_id.is_some_and(|id| {
+                windows.iter().any(|window| {
+                    window.info.window_id == id.0
+                        && eligible(window, &self.profile)
+                        && !self.window_matches(window)
+                })
             })
     }
     fn admit_page(&self, page: &PageInfo, windows: &[NativeWindow]) -> Result<(), CoreError> {
@@ -1373,16 +1398,28 @@ impl BrowserView {
             .list_with_epoch(self.epoch_guard()?)
             .await?;
         let live_page_ids = all.iter().map(|page| page.page_id.clone()).collect();
-        let count = all.len();
-        let pages = if let Some(live) = self.validate_live().await? {
-            all.into_iter()
-                .filter(|page| live.scope.page_matches(page, &live.windows))
-                .collect()
-        } else {
-            all
+        // The count reports how much of the caller's OWN inventory the projection withholds:
+        // pages of this profile/context in an eligible window the pin excludes. The raw
+        // inventory is browser-wide (reconciliation must see every profile), so subtracting
+        // the projected pages from it counted other profiles' and other tasks' tabs and
+        // disclosed their totals to this caller.
+        let (hidden, pages) = match self.validate_live().await? {
+            Some(live) => {
+                let hidden = all
+                    .iter()
+                    .filter(|page| live.scope.hidden_in_other_windows(page, &live.windows))
+                    .count();
+                let pages = all
+                    .into_iter()
+                    .filter(|page| live.scope.page_matches(page, &live.windows))
+                    .collect();
+                (hidden, pages)
+            }
+            // Unbound routing has no scope to leak across, and hides nothing from view.
+            None => (0, all),
         };
         Ok(PageListing {
-            hidden: count - pages.len(),
+            hidden,
             pages,
             live_page_ids,
         })
