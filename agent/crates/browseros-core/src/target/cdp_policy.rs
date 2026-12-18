@@ -9,6 +9,17 @@ pub(super) fn unsupported(method: &str) -> CoreError {
     .into()
 }
 
+/// A raw-CDP caller asked `Target.createTarget` to make a window. Window creation is a
+/// deliberate act with its own tool, which answers with the window it made; the raw path
+/// answers only a tab, so a window appearing from it is invisible to both the caller and a
+/// human watching the browser.
+pub(super) fn new_window_not_allowed() -> CoreError {
+    CoreError::Message(
+        "new_window_not_allowed: use the windows create tool if you deliberately need a new window"
+            .into(),
+    )
+}
+
 pub(super) fn page_method(method: &str, params: &Value) -> Result<(), CoreError> {
     let allowed = page_parameters(method).ok_or_else(|| unsupported(method))?;
     validate_parameters(method, params, allowed)
@@ -1104,38 +1115,27 @@ impl BrowserView {
         {
             return Err(unsupported(METHOD));
         }
-        let created = if params["newWindow"] == true {
-            if scope.pin().is_some() {
-                return Err(TargetError::PinnedRestricts.into());
-            }
-            let mut options = json!({"url":url});
-            let mut bounds = serde_json::Map::new();
-            for key in ["left", "top", "width", "height", "windowState"] {
-                if let Some(value) = params.get(key) {
-                    bounds.insert(key.into(), value.clone());
-                }
-            }
-            if !bounds.is_empty() {
-                options["bounds"] = Value::Object(bounds);
-            }
-            let window = Box::pin(self.scoped_root_cdp("Browser.createWindow", options)).await?;
-            Box::pin(self.scoped_root_cdp(
-                "Browser.getActiveTab",
-                json!({"windowId":window["window"]["windowId"]}),
-            ))
-            .await?
-        } else {
-            if ["left", "top", "width", "height", "windowState"]
-                .iter()
-                .any(|key| params.get(key).is_some())
-            {
-                return Err(unsupported(METHOD));
-            }
-            Box::pin(
-                self.scoped_root_cdp("Browser.createTab", json!({"url":url,"background":true})),
-            )
-            .await?
-        };
+        // `newWindow: true` is an implicit window creation: any bound view may pass any url and
+        // bounds, the browser opens a whole new window and the reply names only its tab. A
+        // window that appears that way is invisible both to the caller and to a human watching
+        // the browser, so it is refused instead of sent (audit: every stray window came from
+        // this ungated path). `windows create` is the deliberate form and lists what it made;
+        // an open that must create a window for a windowless profile goes through
+        // `create_default_window`, which re-reads the catalog and refuses when a window of the
+        // profile already exists.
+        if params["newWindow"] == true {
+            return Err(new_window_not_allowed());
+        }
+        if ["left", "top", "width", "height", "windowState"]
+            .iter()
+            .any(|key| params.get(key).is_some())
+        {
+            return Err(unsupported(METHOD));
+        }
+        let created = Box::pin(
+            self.scoped_root_cdp("Browser.createTab", json!({"url":url,"background":true})),
+        )
+        .await?;
         let id = created["tab"]["targetId"]
             .as_str()
             .ok_or_else(|| unsupported(METHOD))?;
@@ -1152,4 +1152,78 @@ fn group_shrank_at_most(current: &Value, expected: &Value) -> bool {
         return false;
     };
     current.iter().all(|tab| expected.contains(tab))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BrowserSession, BrowserSessionHooks, NativeCapabilities, TargetBinding, TargetIntent,
+        testing::TestConnection,
+    };
+    use std::error::Error;
+
+    /// The first native release with profile targeting, so the capture admits a binding.
+    fn current_native() -> NativeCapabilities {
+        NativeCapabilities::from_browseros_version(Some("0.51.1.3"))
+    }
+
+    async fn eng_view(connection: std::sync::Arc<TestConnection>) -> BrowserView {
+        BrowserView::capture(
+            BrowserSession::new_with_native(
+                connection,
+                BrowserSessionHooks::default(),
+                current_native(),
+            ),
+            Some(TargetBinding {
+                intent: TargetIntent {
+                    browser_profile_id: crate::BrowserProfileId("eng".into()),
+                    directory: "directory-eng".into(),
+                    name: "eng".into(),
+                    window: None,
+                },
+                revision: 1,
+            }),
+            None,
+        )
+        .await
+    }
+
+    /// A raw `Target.createTarget` may open a tab, never a window: the reply names only a
+    /// target, so a window made this way surprises the caller and anyone watching the browser.
+    /// It must fail typed before anything is sent, and `windows create` stays the deliberate
+    /// path.
+    #[tokio::test]
+    async fn raw_create_target_refuses_new_window() -> Result<(), Box<dyn Error>> {
+        let connection = TestConnection::new([
+            (
+                "Browser.getProfiles",
+                json!({"profiles":[{"browserProfileId":"eng","name":"eng",
+                    "directory":"directory-eng","loaded":true,"browserContextId":"live-eng"}]}),
+            ),
+            ("Browser.getWindows", json!({"windows":[]})),
+        ]);
+        let view = eng_view(connection.clone()).await;
+
+        let error = view
+            .create_target(json!({"url":"https://eng.test/new","newWindow":true}))
+            .await
+            .err()
+            .ok_or("a new window was created through Target.createTarget")?;
+
+        assert!(
+            error
+                .to_string()
+                .starts_with("new_window_not_allowed: use the windows create tool"),
+            "{error}"
+        );
+        let calls = connection.calls()?;
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.method != "Browser.createWindow"),
+            "{calls:?}"
+        );
+        Ok(())
+    }
 }

@@ -22,6 +22,12 @@ pub struct Behavior {
     /// passes this resolved value to both cleanup paths as `session_retention`, which also
     /// bounds the retained session state used to finish that cleanup.
     pub tab_close_after: Duration,
+    /// The shorter grace for a finished-agent tab the browser still reports on
+    /// `about:blank`: an abandoned open that never became the task's page, so it holds
+    /// nothing and only crowds the tab strip. It never applies to a tab a live session
+    /// owns or to a real page, which keeps [`Self::tab_close_after`]. `Duration::ZERO`
+    /// disables this extra pass.
+    pub tab_blank_close_after: Duration,
     /// Whether BrowserOS's DOM-only page scripts run in its isolated JavaScript world, which the
     /// page cannot see or tamper with (`browseros_core::page_js`). Off runs every script in the
     /// page's own world, as before isolated worlds; it is the rollout's off switch.
@@ -49,6 +55,9 @@ impl Behavior {
             // A conversation that resumes takes its group back, so a finished group only
             // needs to outlast a short pause before it stops crowding the tab strip.
             tab_close_after: Duration::from_secs(30 * 60),
+            // A failed open leaves a blank tab behind and nothing else; ten minutes is
+            // enough for a retry to reuse it, and a day of retention would bury the strip.
+            tab_blank_close_after: Duration::from_secs(10 * 60),
             isolated_world: true,
             // A hosted harness drives tabs nobody sits in front of.
             working_overlay: match mode {
@@ -151,6 +160,16 @@ const KNOBS: &[Knob] = &[
         apply: |behavior, value| {
             let minutes: NonZeroU32 = value.try_into()?;
             behavior.tab_close_after = Duration::from_secs(u64::from(minutes.get()) * 60);
+            Ok(())
+        },
+    },
+    Knob {
+        section: "tabs",
+        key: "blank_close_after_minutes",
+        apply: |behavior, value| {
+            // Zero is a meaningful value here: it disables the blank pass.
+            let minutes: u32 = value.try_into()?;
+            behavior.tab_blank_close_after = Duration::from_secs(u64::from(minutes) * 60);
             Ok(())
         },
     },
@@ -363,6 +382,40 @@ mod tests {
                 ignored("tabs.limit", "unknown key"),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tests_that_blank_residue_grace_defaults_to_ten_minutes_and_accepts_zero()
+    -> Result<(), toml::de::Error> {
+        // A failed open's blank tab must not wait out the retention window.
+        assert_eq!(hosted().tab_blank_close_after, Duration::from_secs(10 * 60));
+        let applied = read("[tabs]\nblank_close_after_minutes = 3\n", hosted())?;
+        assert!(applied.ignored.is_empty(), "{:?}", applied.ignored);
+        assert_eq!(
+            applied.behavior.tab_blank_close_after,
+            Duration::from_secs(3 * 60)
+        );
+        // Zero is the documented off switch, not an invalid value.
+        let applied = read("[tabs]\nblank_close_after_minutes = 0\n", hosted())?;
+        assert!(applied.ignored.is_empty(), "{:?}", applied.ignored);
+        assert_eq!(applied.behavior.tab_blank_close_after, Duration::ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn tests_that_an_invalid_blank_residue_grace_warns_and_keeps_the_default()
+    -> Result<(), toml::de::Error> {
+        let defaults = hosted();
+        for raw in ["-1", "1.5", "true", "\"10\"", "4294967296"] {
+            let applied = read(
+                &format!("[tabs]\nblank_close_after_minutes = {raw}\n"),
+                defaults,
+            )?;
+            assert_eq!(applied.behavior, defaults, "{raw}");
+            assert_eq!(applied.ignored.len(), 1, "{raw}");
+            assert_eq!(applied.ignored[0].key, "tabs.blank_close_after_minutes");
+        }
         Ok(())
     }
 

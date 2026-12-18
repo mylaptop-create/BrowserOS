@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tokio::sync::broadcast;
 
@@ -134,6 +134,10 @@ pub struct BrowserView {
     // call (Promise.all in a run) would open its own window. Shared by clones; the async lock
     // makes creation single-flight.
     default_window: Arc<tokio::sync::Mutex<Option<WindowId>>>,
+    /// The window this call's default-window creation actually made, if any. It exists only so
+    /// the tool reply can name the window: a caller reading "opened page N" alone cannot tell
+    /// that a new window appeared. Shared by clones, set at creation, never on reuse.
+    default_window_created: Arc<std::sync::Mutex<Option<WindowId>>>,
     /// Hosted viewport modes; `None` keeps every page's geometry as it is.
     viewports: Option<Arc<crate::viewport::Viewports>>,
     /// Features the host withholds for this call (a plan limit). Every gate reads them through
@@ -164,7 +168,7 @@ fn contains_frame(tree: &Value, id: &str) -> bool {
 /// Native window plus the identity sidecar from the same reply. Keeping the raw value avoids
 /// treating the legacy directory label as a context while the generated protocol evolves.
 #[derive(Clone)]
-struct NativeWindow {
+pub(super) struct NativeWindow {
     info: WindowInfo,
     meta: crate::ProfileMeta,
     raw: Value,
@@ -272,6 +276,105 @@ fn eligible(window: &NativeWindow, profile: &BrowserProfileInfo) -> bool {
             .browser_context_id
             .as_ref()
             .is_none_or(|context| window.meta.live_browser_context_id.as_ref() == Some(context))
+}
+
+/// Which window a windowless bound open may use, decided from a fresh catalog read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DefaultWindowPlan {
+    /// A window this view may act in is already open: use it instead of adding another.
+    Reuse(WindowId),
+    /// This profile has no window at all: create one.
+    Create,
+}
+
+/// Decides a default window from the live catalog rather than from `eligible()` alone.
+///
+/// `eligible()` answers "may this view act in that window right now", not "does this profile
+/// have a window". When the only window of a profile comes back momentarily without its
+/// profile/context sidecar, or the user's focused window is a popup, `eligible()` is empty
+/// while the profile plainly has a window. Creating a window in that state leaves a second
+/// window behind that no caller asked for, and the reply ("opened page N") never says so.
+/// So every window that could be this profile's — eligible, unattributable, wrong type or
+/// another context — blocks creation; only a catalog with no window of this profile does not.
+/// The caller lists windows and retries, which is cheap and visible, instead of silently
+/// gaining a window.
+pub(super) fn plan_default_window(
+    windows: &[NativeWindow],
+    scope: &CapturedScope,
+) -> Result<DefaultWindowPlan, CoreError> {
+    if let Some(window) = windows.iter().find(|window| scope.window_matches(window)) {
+        return Ok(DefaultWindowPlan::Reuse(WindowId(window.info.window_id)));
+    }
+    if let Some(window) = windows
+        .iter()
+        .find(|window| possibly_profile_window(window, &scope.profile))
+    {
+        return Err(window_unavailable(window, &scope.profile));
+    }
+    Ok(DefaultWindowPlan::Create)
+}
+
+/// Whether this window could be the captured profile's own, judged from a reply that may be
+/// incomplete. A window reported for another profile is that profile's and never blocks
+/// creation; one reported without the identity sidecar (or with the same live context only)
+/// could be ours, so it is never a reason to add a second window of the same profile.
+fn possibly_profile_window(window: &NativeWindow, profile: &BrowserProfileInfo) -> bool {
+    match window.meta.browser_profile_id.as_ref() {
+        Some(id) => id == &profile.browser_profile_id,
+        None => match (
+            window.meta.live_browser_context_id.as_ref(),
+            profile.browser_context_id.as_ref(),
+        ) {
+            (Some(context), Some(scope_context)) => context == scope_context,
+            _ => true,
+        },
+    }
+}
+
+/// A window of this profile exists but this view cannot act in it: the caller retries after
+/// looking at the window rather than getting a second one. The reason is kept short and names
+/// only this profile's own window, never metadata from another profile.
+fn window_unavailable(window: &NativeWindow, profile: &BrowserProfileInfo) -> CoreError {
+    let reason = if window.raw["windowType"] != "normal" {
+        format!(
+            "it is a {} window, not a normal one",
+            window.raw["windowType"].as_str().unwrap_or("non-normal")
+        )
+    } else if window.meta.browser_profile_id.is_none() {
+        "its reply names neither a profile nor a live context for it".to_string()
+    } else {
+        "it belongs to another context of this profile".to_string()
+    };
+    CoreError::Message(format!(
+        "window_unavailable: window {} of profile {} is not usable for this open ({reason}); list windows and retry, or use windows create if you deliberately need a new window",
+        window.info.window_id, profile.browser_profile_id
+    ))
+}
+
+/// Process-wide single flight for default-window creation, keyed by profile.
+///
+/// The per-view `default_window` mutex only serializes one view's own opens; two sessions
+/// bound to the same profile capture separately, and their two views would each create a
+/// window of their own for that profile. This map is the only place the whole process agrees
+/// on "one creator per profile"; everyone who arrives later queues on the same lock, re-reads
+/// the catalog and reuses the window the first one made. One tiny lock per profile the host
+/// ever opened is kept for the process lifetime rather than reclaimed mid-flight.
+static DEFAULT_WINDOW_FLIGHTS: OnceLock<
+    std::sync::Mutex<HashMap<BrowserProfileId, Arc<tokio::sync::Mutex<()>>>>,
+> = OnceLock::new();
+
+fn default_window_flight(
+    profile: &BrowserProfileId,
+) -> Result<Arc<tokio::sync::Mutex<()>>, CoreError> {
+    let flights = DEFAULT_WINDOW_FLIGHTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut flights = flights
+        .lock()
+        .map_err(|_| CoreError::Message("default window flight lock poisoned".into()))?;
+    Ok(Arc::clone(
+        flights
+            .entry(profile.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    ))
 }
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, CoreError> {
     serde_json::from_value(value).map_err(|err| CoreError::Message(err.to_string()))
@@ -693,6 +796,7 @@ impl BrowserView {
             expected_creation_epoch: None,
             creation_receipts: Arc::new(std::sync::RwLock::new(HashMap::new())),
             default_window: Arc::new(tokio::sync::Mutex::new(None)),
+            default_window_created: Arc::new(std::sync::Mutex::new(None)),
             viewports: None,
             signals: session.page_signals.clone(),
             signal_windows: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
@@ -2228,20 +2332,66 @@ impl BrowserView {
     /// its tab in it with createTab, so each page is identified by its own creation reply (the
     /// window keeps the browser's initial tab). An explicit target without a window keeps
     /// `no_profile_window` instead.
+    ///
+    /// Creation is never inferred from an empty `eligible()` set: the catalog is re-read under
+    /// a process-wide per-profile flight, and any window that could already be this profile's
+    /// answers `window_unavailable` instead. Only a profile that has no window at all gets one,
+    /// so a reply that momentarily omits a window's sidecars (or a focused popup) can never
+    /// leave a second window behind. The view's own cache stays first: one open call that
+    /// creates the window shares it with every later open through the same view.
     pub(super) async fn create_default_window(&self) -> Result<WindowId, CoreError> {
+        let Some(scope) = self.scope()? else {
+            return Err(cdp_policy::unsupported("Browser.createWindow"));
+        };
         let mut opened = self.default_window.lock().await;
         if let Some(window) = *opened
             && self.validate_window(window).await.is_ok()
         {
             return Ok(window);
         }
-        let created = Box::pin(self.scoped_root_cdp("Browser.createWindow", json!({}))).await?;
-        let window = created["window"]["windowId"]
-            .as_i64()
-            .map(WindowId)
-            .ok_or_else(|| cdp_policy::unsupported("Browser.createWindow"))?;
+        // Two sessions bound to the same profile capture separately, so their per-view locks
+        // never meet; the profile-keyed flight is what keeps them from each opening a window
+        // of their own (see [`DEFAULT_WINDOW_FLIGHTS`]). The second arrival re-reads the
+        // catalog below and reuses the first one's window.
+        let flight = default_window_flight(&scope.profile.browser_profile_id)?;
+        let _flight = flight.lock().await;
+        // Decide from a fresh read, never from the frozen capture: a window may exist since
+        // capture (made by this flight's predecessor, by the user, or by another host) and the
+        // capture's placement cannot see it.
+        let windows = self.read_windows_with_epoch(self.epoch_guard()?).await?;
+        let window = match plan_default_window(&windows, scope)? {
+            DefaultWindowPlan::Reuse(window) => window,
+            DefaultWindowPlan::Create => {
+                let created =
+                    Box::pin(self.scoped_root_cdp("Browser.createWindow", json!({}))).await?;
+                let window = created["window"]["windowId"]
+                    .as_i64()
+                    .map(WindowId)
+                    .ok_or_else(|| cdp_policy::unsupported("Browser.createWindow"))?;
+                self.record_created_default_window(window);
+                window
+            }
+        };
         *opened = Some(window);
         Ok(window)
+    }
+    /// Remembers the window this call created for a windowless profile so the tool reply can
+    /// name it: "opened page N" alone cannot tell a caller that a new window appeared. Set only
+    /// on creation, never on reuse, and poisoning is ignored on purpose — this is a reply hint,
+    /// not admission.
+    fn record_created_default_window(&self, window: WindowId) {
+        if let Ok(mut created) = self.default_window_created.lock() {
+            *created = Some(window);
+        }
+    }
+    /// The window this call's opens created for a windowless profile, if any. `None` when the
+    /// open reused a window, and for views that never create default windows at all.
+    #[must_use]
+    pub fn created_default_window(&self) -> Option<WindowId> {
+        self.default_window_created
+            .lock()
+            .ok()
+            .and_then(|created| *created)
     }
     pub async fn close_page(&self, page: PageId) -> Result<(), CoreError> {
         if self.epoch_guard()?.is_none() {
@@ -2356,9 +2506,83 @@ impl BrowserView {
         if self.epoch_guard()?.is_none() {
             return self.session.windows.close(w).await;
         }
+        self.refuse_last_window_close(w).await?;
         self.cdp("Browser.closeWindow", json!({"windowId":w.0}), None)
             .await?;
         Ok(())
+    }
+    /// Refuses a close that would remove the last normal window of the captured profile while
+    /// that window holds tabs this view cannot account for as its own.
+    ///
+    /// The last window is the only placement every other caller of the profile can open into;
+    /// closing it makes Chromium answer their next open by creating a fresh window — the silent
+    /// auto-window that always reacts to a window's disappearance. Dropping the tabs it holds
+    /// silently is worse than failing this one call, so the guard refuses instead of closing.
+    /// Every other close (another eligible window still open, or a window with only this view's
+    /// own pages) keeps working.
+    ///
+    /// Ownership here is core's own terms: the registry places every live tab, while the
+    /// projection lists only pages this view admits. A tab in the roster but not in the
+    /// projection — another profile's, another context's, or one the pin hides — is not this
+    /// view's to destroy, and a native `tabCount` above the admitted count is the same
+    /// statement from the window's side. Per-task ownership of same-profile tabs lives in the
+    /// task host, not in core; a host that knows it may tighten this further.
+    async fn refuse_last_window_close(&self, w: WindowId) -> Result<(), CoreError> {
+        let Some(live) = self.validate_live().await? else {
+            return Ok(());
+        };
+        let scope = &live.scope;
+        let mut eligible_windows = live
+            .windows
+            .iter()
+            .filter(|window| eligible(window, &scope.profile));
+        let is_last = eligible_windows
+            .next()
+            .is_some_and(|window| window.info.window_id == w.0)
+            && eligible_windows.next().is_none();
+        if !is_last {
+            return Ok(());
+        }
+        let Some(native) = live
+            .windows
+            .iter()
+            .find(|window| window.info.window_id == w.0)
+        else {
+            return Ok(());
+        };
+        let all = self
+            .session
+            .pages
+            .list_with_epoch(self.epoch_guard()?)
+            .await?;
+        let own = self.list_pages().await?.pages;
+        let mut foreign: Vec<PageId> = all
+            .iter()
+            .filter(|page| page.window_id == Some(w))
+            .filter(|page| !own.iter().any(|own| own.page_id == page.page_id))
+            .map(|page| page.page_id.clone())
+            .collect();
+        let own_in_window = own.iter().filter(|page| page.window_id == Some(w)).count();
+        if foreign.is_empty()
+            && usize::try_from(native.info.tab_count).unwrap_or(0) <= own_in_window
+        {
+            return Ok(());
+        }
+        foreign.sort();
+        let listed = foreign
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = if listed.is_empty() {
+            "none admitted".to_string()
+        } else {
+            listed
+        };
+        Err(CoreError::Message(format!(
+            "last_window_in_use: window {w} is the last window of profile {} and holds tabs this task does not own ({detail}); list windows and the tabs in it, or close those pages first",
+            scope.profile.browser_profile_id
+        )))
     }
     pub async fn cdp(
         &self,
@@ -2560,6 +2784,12 @@ impl BrowserView {
 
 #[cfg(test)]
 mod tests;
+
+/// Window-creation admission (default window, process-wide flight, close guard) driven through
+/// the public view, kept apart from `tests.rs`'s native fixture so the two can evolve alone.
+#[cfg(test)]
+#[path = "target/default_window_tests.rs"]
+mod default_window_tests;
 
 #[path = "native_operation.rs"]
 mod native_operation;

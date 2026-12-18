@@ -992,6 +992,8 @@ impl ClawMcpService {
     /// Direct callers already represent started legacy work, so they keep the
     /// historical open-a-task intent; `initialize`/`on_initialized` and tool
     /// calls pass their explicit intent to `ensure_session_started_with_intent`.
+    /// Test-only convenience: production always states its intent.
+    #[cfg(test)]
     async fn ensure_session_started(
         &self,
         session_id: SessionId,

@@ -7,7 +7,7 @@ use crate::{
     ids::ConvoId,
     services::{
         browser::color_for_slug,
-        sessions::{PageOwnership, ScopedGroupKey, Session, TabGroup, TitleSync},
+        sessions::{PageOwnership, ScopedGroupKey, Session, TabGroup, TabGroupColor, TitleSync},
     },
 };
 use browseros_core::{BrowserSession, PageId, WindowId, target::BrowserView};
@@ -36,7 +36,9 @@ fn groups_automatically(call: &ToolCall) -> bool {
     call.state.config.behavior.tab_grouping.is_automatic()
 }
 
-/// Creates or joins the durable tab group for a successful `tabs new` call.
+/// Creates or joins the durable tab group for a successful `tabs new` call, reconciles
+/// ownership after an agent's own `tab_groups` mutation, and names the destination in
+/// the reply.
 pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Option<ToolResult>>> {
     Box::pin(async move {
         if context.result.is_error || !groups_automatically(context.call) {
@@ -45,13 +47,20 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         if context.call.identity.is_none() || context.call.browser_session.is_none() {
             return Ok(None);
         }
-        let created = if context.call.flags.new_page {
-            match result_page_id(context.result) {
-                Some(page_id) => created_page(context.call, page_id).await,
-                None => None,
-            }
-        } else {
-            None
+        // An agent that creates or updates a group of its own pages is choosing the
+        // group this task works in, so that group becomes the session's group here
+        // rather than on the next `tabs new`.
+        if context.call.tool().name == "tab_groups" {
+            reconcile_agent_group(&context).await;
+            return Ok(None);
+        }
+        if !context.call.flags.new_page {
+            return Ok(None);
+        }
+        let page_id = result_page_id(context.result);
+        let created = match page_id {
+            Some(page_id) => created_page(context.call, page_id).await,
+            None => None,
         };
         // Computed before the group work is spawned, because that work creates this
         // session's own group and the listing would then report it as a candidate
@@ -60,10 +69,227 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         // Detach browser-group synchronization so cosmetic/durable grouping cannot
         // delay the tool response. Failed creation capture skips all group writes;
         // existing-page calls can still synchronize their already captured view.
-        if !context.call.flags.new_page || created.is_some() {
-            drop(spawn_tab_group_work(context.call.clone(), created));
+        //
+        // A lost receipt is not retried here on a detached task: core proves the page
+        // incarnation from that receipt, and another attempt would either add a tab it
+        // cannot prove (the replacement hazard this capture exists to stop) or fail
+        // after the reply has already claimed a group. `created_page` already reconciled
+        // the registry once, so the reply says plainly that grouping did not happen.
+        if let Some(created) = created {
+            drop(spawn_tab_group_work(context.call.clone(), Some(created)));
         }
-        Ok(notice.map(|notice| append_notice(context.result, notice)))
+        let mut annotated = notice.map(|notice| append_notice(context.result, notice));
+        if let Some(page_id) = page_id
+            && created.is_none()
+        {
+            annotated = Some(append_notice(
+                annotated.as_ref().unwrap_or(context.result),
+                format!(
+                    "note: page {page_id} was opened but not added to its tab group (creation receipt lost)"
+                ),
+            ));
+        } else if let Some(line) = group_reply_line(&context, page_id).await {
+            annotated = Some(append_notice(
+                annotated.as_ref().unwrap_or(context.result),
+                line,
+            ));
+        }
+        Ok(annotated)
+    })
+}
+
+/// One deterministic line saying where the new page is, or where its grouping is
+/// taking it. Never names a group the effect does not plan to use.
+async fn group_reply_line(context: &ToolEffectContext<'_>, page_id: Option<u32>) -> Option<String> {
+    let page_id = page_id?;
+    let actual = context
+        .call
+        .browser_session
+        .as_ref()?
+        .pages
+        .get_info(PageId(page_id))
+        .await
+        .and_then(|page| page.group_id);
+    if let Some(group_id) = actual {
+        return Some(format!("in group {group_id}"));
+    }
+    if let Some(group_id) = planned_group_id(context.call) {
+        return Some(format!("grouping pending in {group_id}"));
+    }
+    Some("grouping pending in a new group".to_string())
+}
+
+fn planned_group_id(call: &ToolCall) -> Option<String> {
+    call.raw_args
+        .get("groupId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|group| !group.is_empty())
+        .map(str::to_string)
+        .or_else(|| call.default_tab_group_id.clone())
+}
+
+/// Makes a group the agent created for its own pages this task's group.
+///
+/// A group the agent minted (a titled `create`, or any `update` of a group it named)
+/// is where it intends to keep working. Recording it as the session's group is what
+/// stops the next plain `tabs new` from starting a second group and splitting the task.
+/// A group holding any page of another conversation is never adopted: that is the
+/// borrowed rule, where only placement follows the other task's group.
+async fn reconcile_agent_group(context: &ToolEffectContext<'_>) {
+    let call = context.call;
+    let Some(action) = call.raw_args.get("action").and_then(Value::as_str) else {
+        return;
+    };
+    let named = call
+        .raw_args
+        .get("groupId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|group| !group.is_empty());
+    let titled = call
+        .raw_args
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|title| !title.trim().is_empty());
+    let adopts = match action {
+        // A new group the agent titled itself, not a join of one that exists.
+        "create" => named.is_none() && titled,
+        "update" => named.is_some(),
+        _ => return,
+    };
+    if !adopts {
+        return;
+    }
+    let Some(identity) = call.identity.as_ref() else {
+        return;
+    };
+    let Some(group) = context
+        .result
+        .structured_content
+        .as_ref()
+        .and_then(|value| value.get("group"))
+    else {
+        return;
+    };
+    let Some(group_id) = group
+        .get("groupId")
+        .and_then(Value::as_str)
+        .filter(|group| !group.is_empty())
+    else {
+        return;
+    };
+    let ownership = call.state.sessions.ownership();
+    // Without a member list nothing proves the group is this conversation's, and
+    // adopting on an empty listing would claim a group of somebody else's tabs.
+    let members = group
+        .get("pageIds")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if members.is_empty() {
+        return;
+    }
+    for member in members.iter().filter_map(Value::as_u64) {
+        let page = PageId(u32::try_from(member).unwrap_or_default());
+        if ownership.owner_of_page(&page).await != Some(identity.ownership_key.clone()) {
+            return;
+        }
+    }
+    let key = &identity.ownership_key;
+    if ownership.tab_group_ref(key).await.as_deref() == Some(group_id) {
+        return;
+    }
+    let title = group
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let color = group
+        .get("color")
+        .and_then(Value::as_str)
+        .and_then(tab_group_color_from_name)
+        .unwrap_or_else(|| color_for_slug(identity.agent.slug()));
+    let window = group.get("windowId").and_then(Value::as_i64).map(WindowId);
+    let profile = call
+        .view
+        .as_ref()
+        .and_then(|view| view.scope().ok().flatten())
+        .map(|scope| scope.binding.intent.browser_profile_id.clone());
+    let previous = ownership.group(key).await;
+    if title.is_empty() {
+        ownership
+            .set_tab_group(key.clone(), Some(group_id.to_string()), Some(color))
+            .await;
+    } else {
+        ownership
+            .set_tab_group_with_title(key.clone(), group_id.to_string(), color, title.clone())
+            .await;
+    }
+    if let Some(window_id) = window {
+        ownership
+            .remember_scoped_group(
+                key,
+                ScopedGroupKey {
+                    browser_profile_id: profile.clone(),
+                    window_id,
+                },
+                TabGroup {
+                    group_ref: Some(group_id.to_string()),
+                    window_id: Some(window_id),
+                    color: Some(color),
+                    title: TitleSync::Synced(title),
+                    ..TabGroup::default()
+                },
+            )
+            .await;
+    }
+    // The previous group is no longer this window's destination, so its scoped key
+    // must not be read as one. Its own lifecycle record is kept: its tabs are still
+    // owned by this conversation until the captured group is cleaned up.
+    if let Some(previous) = previous
+        && let (Some(previous_ref), Some(previous_window)) =
+            (previous.group_ref, previous.window_id)
+        && previous_ref != group_id
+    {
+        let previous_profile = previous
+            .scope
+            .as_ref()
+            .and_then(|scope| scope.browser_profile_id.clone())
+            .or_else(|| profile.clone());
+        ownership
+            .detach_captured_group(
+                &identity.ownership_key,
+                &ScopedGroupKey {
+                    browser_profile_id: previous_profile,
+                    window_id: previous_window,
+                },
+                &previous_ref,
+            )
+            .await;
+    }
+    if let Err(error) = call
+        .state
+        .targets
+        .remember_group(&call.session_id, group_id)
+        .await
+    {
+        warn!(%error, "tab group task correlation persistence failed");
+    }
+}
+
+fn tab_group_color_from_name(name: &str) -> Option<TabGroupColor> {
+    Some(match name {
+        "grey" => TabGroupColor::Grey,
+        "blue" => TabGroupColor::Blue,
+        "red" => TabGroupColor::Red,
+        "yellow" => TabGroupColor::Yellow,
+        "green" => TabGroupColor::Green,
+        "pink" => TabGroupColor::Pink,
+        "purple" => TabGroupColor::Purple,
+        "cyan" => TabGroupColor::Cyan,
+        "orange" => TabGroupColor::Orange,
+        _ => return None,
     })
 }
 
@@ -171,6 +397,18 @@ pub struct CreatedPage {
 }
 
 pub(crate) async fn created_page(call: &ToolCall, page_id: u32) -> Option<CreatedPage> {
+    if let Some(created) = capture_created_page(call, page_id).await {
+        return Some(created);
+    }
+    // A miss here is usually the browser's (tabId, targetId) pair swap: the receipt
+    // still describes the tab the open returned, while the shared registry has not
+    // seen that incarnation yet. One listing reconciles it, so a first page whose
+    // receipt arrived late is still grouped instead of silently losing its group.
+    call.browser_session.as_ref()?.pages.list().await.ok()?;
+    capture_created_page(call, page_id).await
+}
+
+async fn capture_created_page(call: &ToolCall, page_id: u32) -> Option<CreatedPage> {
     // The shared registry can reconcile another incarnation while ownership or
     // response work awaits. Core validates this candidate against the creating
     // view's immutable receipt; the registry alone cannot prove creation identity.
@@ -500,7 +738,14 @@ async fn ensure_captured_tab_group(
     // A page may already be in an explicitly requested group. Reuse its actual
     // destination without claiming other tabs or granting lifecycle ownership.
     let title = desired_group_title(&identity.session).await;
-    let color = color_for_slug(identity.agent.slug());
+    // The host colours every *auto* group by agent slug, but an explicit colour the
+    // agent asked for at create must survive the adoption below: the ownership record
+    // already holds the group's real colour by then, so prefer it and use the slug
+    // colour only for a group this host is about to mint itself.
+    let color = ownership
+        .tab_group_color(&identity.ownership_key)
+        .await
+        .unwrap_or_else(|| color_for_slug(identity.agent.slug()));
     let (group_id, borrowed) = if let Some(group_id) = page.group_id {
         let borrowed = !call
             .state
@@ -2845,10 +3090,11 @@ mod tests {
         call.browser_session = Some(browser);
         call.default_tab_group_id = None;
 
-        assert!(
-            apply_tabs_new(&call).await.is_none(),
-            "an agent already passing a groupId needs no nudge"
-        );
+        let annotated = apply_tabs_new(&call)
+            .await
+            .unwrap_or_else(|| panic!("the destination line is always added"));
+        let text = note_text(&annotated);
+        assert!(!text.contains("may be earlier tasks"), "{text}");
         Ok(())
     }
 
@@ -2865,10 +3111,11 @@ mod tests {
         call.browser_session = Some(browser);
         call.default_tab_group_id = Some("group-mine".to_string());
 
-        assert!(
-            apply_tabs_new(&call).await.is_none(),
-            "a session mid-task must not be told to reuse something"
-        );
+        let annotated = apply_tabs_new(&call)
+            .await
+            .unwrap_or_else(|| panic!("the destination line is always added"));
+        let text = note_text(&annotated);
+        assert!(!text.contains("may be earlier tasks"), "{text}");
         Ok(())
     }
 
@@ -2885,10 +3132,11 @@ mod tests {
         call.browser_session = Some(browser);
         call.default_tab_group_id = None;
 
-        assert!(
-            apply_tabs_new(&call).await.is_none(),
-            "only this client's own groups are candidates"
-        );
+        let annotated = apply_tabs_new(&call)
+            .await
+            .unwrap_or_else(|| panic!("the destination line is always added"));
+        let text = note_text(&annotated);
+        assert!(!text.contains("may be earlier tasks"), "{text}");
         Ok(())
     }
 
@@ -3498,6 +3746,308 @@ mod tests {
             panic!("group dispatch should time out");
         };
         assert!(error.contains("timed out after 10000ms"));
+        Ok(())
+    }
+
+    /// A first page whose creation receipt is not derivable yet used to lose its
+    /// grouping silently, which left the session's second page to start the group
+    /// alone. One listing reconciles the pair swap and the first page joins too.
+    #[tokio::test]
+    async fn first_page_grouping_survives_a_late_creation_receipt() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        let transport = ProfileConnection::new();
+        let browser = crate::api::mcp::test_support::current_session(transport.clone());
+        browser.pages.list().await?;
+        let mut call = tool_call("tabs", json!({ "action": "new" })).await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(BrowserView::unbound(browser.clone(), Some(WindowId(1))));
+        // A tab the registry has not seen: the receipt lookup misses until a listing
+        // reconciles it.
+        BrowserView::unbound(browser.clone(), None)
+            .cdp(
+                "Browser.createTab",
+                json!({"url":"https://synthetic.invalid/first", "windowId":1}),
+                None,
+            )
+            .await?;
+        let created = created_page(&call, 4)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("the listing retry never re-derived the receipt"))?;
+        run_tab_group_work(call, Some(created)).await;
+        let groups = transport
+            .groups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(groups.len(), 1, "the first page opened the session group");
+        assert_eq!(groups[0]["tabIds"], json!([104]));
+        Ok(())
+    }
+
+    /// A page whose receipt really cannot be proven is left where the browser put it,
+    /// and the reply says so instead of claiming a group.
+    #[tokio::test]
+    async fn a_lost_creation_receipt_is_reported_instead_of_claimed() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        let transport = ProfileConnection::new();
+        let browser = crate::api::mcp::test_support::current_session(transport.clone());
+        browser.pages.list().await?;
+        let mut call = tool_call("tabs", json!({ "action": "new" })).await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(BrowserView::unbound(browser.clone(), None));
+        let result = ToolResult::text("opened", Some(json!({ "page": 77 })));
+        let annotated = apply(ToolEffectContext {
+            call: &call,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the reply should say grouping was not confirmed"))?;
+        let text = note_text(&annotated);
+        assert!(text.contains("opened"), "{text}");
+        assert!(
+            text.contains(
+                "page 77 was opened but not added to its tab group (creation receipt lost)"
+            ),
+            "{text}"
+        );
+        assert!(
+            transport
+                .groups
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "an unproven page never opens a group"
+        );
+        assert!(
+            transport
+                .calls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .all(|(method, _)| method != "Browser.createTabGroup")
+        );
+        Ok(())
+    }
+
+    /// An agent that makes a group of its own pages is choosing the group its task
+    /// works in: the next plain `tabs new` must join it instead of starting a second
+    /// group and splitting the task.
+    #[tokio::test]
+    async fn an_agents_own_group_becomes_its_current_group() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        let transport = ProfileConnection::new();
+        let browser = crate::api::mcp::test_support::current_session(transport);
+        let mut call = tool_call(
+            "tab_groups",
+            json!({"action":"create", "pages":[1,2], "title":"codex/own-task"}),
+        )
+        .await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(BrowserView::unbound(browser, None));
+        let key = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+            .ownership_key
+            .clone();
+        let ownership = call.state.sessions.ownership();
+        ownership.claim_page(key.clone(), PageId(1)).await;
+        ownership.claim_page(key.clone(), PageId(2)).await;
+        let result = ToolResult::text(
+            "grouped into group-1",
+            Some(
+                json!({"group":{"groupId":"group-1","windowId":1,"title":"codex/own-task",
+                "color":"purple","collapsed":false,"pageIds":[1,2]}}),
+            ),
+        );
+        apply(ToolEffectContext {
+            call: &call,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await?;
+
+        assert_eq!(
+            ownership.tab_group_ref(&key).await.as_deref(),
+            Some("group-1")
+        );
+        assert_eq!(
+            ownership
+                .scoped_group(
+                    &key,
+                    &ScopedGroupKey {
+                        browser_profile_id: None,
+                        window_id: WindowId(1),
+                    },
+                )
+                .await
+                .and_then(|group| group.group_ref)
+                .as_deref(),
+            Some("group-1"),
+            "the group is remembered for its captured window"
+        );
+        assert_eq!(
+            ownership.tab_group_color(&key).await,
+            Some(TabGroupColor::Purple)
+        );
+        Ok(())
+    }
+
+    /// The borrowed rule outranks convenience: a group that holds another
+    /// conversation's page is never adopted as this one's.
+    #[tokio::test]
+    async fn a_group_holding_foreign_pages_is_never_adopted() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        let transport = ProfileConnection::new();
+        let browser = crate::api::mcp::test_support::current_session(transport);
+        let mut call = tool_call(
+            "tab_groups",
+            json!({"action":"update", "groupId":"group-shared", "title":"codex/mine"}),
+        )
+        .await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(BrowserView::unbound(browser, None));
+        let key = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+            .ownership_key
+            .clone();
+        let ownership = call.state.sessions.ownership();
+        ownership.claim_page(key.clone(), PageId(1)).await;
+        ownership
+            .claim_page(ConvoId::new("cowork-other"), PageId(2))
+            .await;
+        let result = ToolResult::text(
+            "updated group-shared",
+            Some(json!({"group":{"groupId":"group-shared","windowId":1,
+                "title":"codex/mine","color":"blue","collapsed":false,"pageIds":[1,2]}})),
+        );
+        apply(ToolEffectContext {
+            call: &call,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await?;
+
+        assert_eq!(ownership.tab_group_ref(&key).await, None);
+        assert_eq!(
+            ownership.owner_of_page(&PageId(2)).await,
+            Some(ConvoId::new("cowork-other"))
+        );
+        Ok(())
+    }
+
+    /// Adopting the agent's own new group must stop the previous window's placement
+    /// from reading as this task's, while its own lifecycle record is kept.
+    #[tokio::test]
+    async fn adopting_an_own_group_detaches_the_previous_placement() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        let transport = ProfileConnection::new();
+        let browser = crate::api::mcp::test_support::current_session(transport);
+        let mut call = tool_call(
+            "tab_groups",
+            json!({"action":"create", "pages":[1,2], "title":"codex/new-task"}),
+        )
+        .await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(BrowserView::unbound(browser, None));
+        let key = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+            .ownership_key
+            .clone();
+        let ownership = call.state.sessions.ownership();
+        ownership.claim_page(key.clone(), PageId(1)).await;
+        ownership.claim_page(key.clone(), PageId(2)).await;
+        ownership
+            .remember_scoped_group(
+                &key,
+                ScopedGroupKey {
+                    browser_profile_id: None,
+                    window_id: WindowId(2),
+                },
+                TabGroup {
+                    group_ref: Some("group-old".to_string()),
+                    window_id: Some(WindowId(2)),
+                    ..TabGroup::default()
+                },
+            )
+            .await;
+        let result = ToolResult::text(
+            "grouped into group-new",
+            Some(json!({"group":{"groupId":"group-new","windowId":1,
+                "title":"codex/new-task","color":"green","collapsed":false,"pageIds":[1,2]}})),
+        );
+        apply(ToolEffectContext {
+            call: &call,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await?;
+
+        assert_eq!(
+            ownership.tab_group_ref(&key).await.as_deref(),
+            Some("group-new")
+        );
+        assert_eq!(
+            ownership
+                .scoped_group(
+                    &key,
+                    &ScopedGroupKey {
+                        browser_profile_id: None,
+                        window_id: WindowId(2),
+                    },
+                )
+                .await
+                .and_then(|group| group.group_ref),
+            None,
+            "the old window's placement is detached"
+        );
+        assert_eq!(
+            ownership.groups(&key).await.len(),
+            2,
+            "its lifecycle record is kept for its own tabs"
+        );
+        Ok(())
+    }
+
+    /// The reply names the group the page went to or is still heading for, so an
+    /// agent that reads ownership right away does not see "no group" and react badly.
+    #[tokio::test]
+    async fn tabs_new_reply_says_where_the_page_is_grouped_or_going() -> anyhow::Result<()> {
+        let recorder = Arc::new(GroupDispatchRecorder::new());
+        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
+        assert_eq!(browser.pages.list().await?.len(), 2);
+        let mut call =
+            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
+        call.view = Some(BrowserView::unbound(browser.clone(), None));
+        call.browser_session = Some(browser.clone());
+        let annotated = apply_tabs_new(&call)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("the destination line is always added"))?;
+        assert!(
+            note_text(&annotated).contains("grouping pending in a new group"),
+            "{}",
+            note_text(&annotated)
+        );
+
+        let mut known = call.clone();
+        known.default_tab_group_id = Some("group-mine".to_string());
+        let annotated = apply_tabs_new(&known)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("the destination line is always added"))?;
+        assert!(
+            note_text(&annotated).contains("grouping pending in group-mine"),
+            "{}",
+            note_text(&annotated)
+        );
         Ok(())
     }
 }

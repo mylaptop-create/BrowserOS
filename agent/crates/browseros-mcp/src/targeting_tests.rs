@@ -578,6 +578,19 @@ async fn ctx(
     }))
 }
 
+/// A view with no profile/window scope: its listings cover the whole browser.
+fn unbound_ctx(session: Arc<BrowserSession>) -> ToolCtx {
+    ToolCtx::new(BrowserToolOptions {
+        browser: BrowserView::unbound(session, None),
+        target: None,
+        defaults: BrowserToolDefaults::default(),
+        cancel: CancellationToken::new(),
+        output_files: create_browser_output_file_access(),
+        inner_call_hook: None,
+        preloaded_helpers: Vec::new(),
+    })
+}
+
 async fn call(ctx: &ToolCtx, name: &str, args: Value) -> anyhow::Result<ToolResult> {
     let def = catalog()
         .into_iter()
@@ -2777,6 +2790,89 @@ async fn explicit_group_gone_mid_open_errors_and_closes_its_tab() -> anyhow::Res
             .filter(|call| call.method == "Browser.closeTab")
             .count(),
         1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unbound_stale_explicit_group_opens_ungrouped_with_a_note() -> anyhow::Result<()> {
+    let connection = FixtureConnection::new();
+    let session = BrowserSession::new_with_native(
+        connection.clone(),
+        BrowserSessionHooks::default(),
+        crate::tests::current_native(),
+    );
+    // An unbound view sees every group, so an id its listing does not hold names no
+    // live group: the request degrades to an ungrouped page instead of a typed error
+    // that no reply could explain. The note the tool already promises says why.
+    let unbound = unbound_ctx(session);
+    let opened = call(
+        &unbound,
+        "tabs",
+        json!({ "action": "new", "groupId": "group-gone" }),
+    )
+    .await?;
+    let text = text(&opened);
+    assert!(!opened.is_error, "{text}");
+    assert!(text.contains("group group-gone is not open"), "{text}");
+    let calls = connection.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.method == "Browser.createTab")
+            .count(),
+        1,
+        "the open happens once, ungrouped"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.method == "Browser.addTabsToGroup"),
+        "a group that cannot be joined is never asked for: {calls:?}"
+    );
+    let mut created = None;
+    connection.change(|state| {
+        created = state
+            .tabs
+            .iter()
+            .filter_map(|tab| tab["tabId"].as_i64().map(|id| (id, tab.clone())))
+            .max_by_key(|(id, _)| *id)
+            .map(|(_, tab)| tab);
+    });
+    let created = created.ok_or_else(|| anyhow::anyhow!("the created tab is missing"))?;
+    assert!(created.get("groupId").is_none(), "{created}");
+    Ok(())
+}
+
+/// Chromium destroys a group with its last tab, and closing that group is the last
+/// step of a finished task. It has to answer success, not an error to interpret.
+#[tokio::test]
+async fn closing_a_destroyed_group_answers_success() -> anyhow::Result<()> {
+    let connection = FixtureConnection::new();
+    let session = BrowserSession::new_with_native(
+        connection.clone(),
+        BrowserSessionHooks::default(),
+        crate::tests::current_native(),
+    );
+    let unbound = unbound_ctx(session);
+    let closed = call(
+        &unbound,
+        "tab_groups",
+        json!({ "action": "close", "groupId": "group-gone" }),
+    )
+    .await?;
+    assert!(!closed.is_error, "{}", text(&closed));
+    assert!(
+        text(&closed).contains("group group-gone is already closed"),
+        "{}",
+        text(&closed)
+    );
+    assert!(
+        !connection
+            .calls()
+            .iter()
+            .any(|call| call.method == "Browser.closeTabGroup"),
+        "a group that is already gone needs no native close"
     );
     Ok(())
 }

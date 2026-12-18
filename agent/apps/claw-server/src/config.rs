@@ -95,6 +95,8 @@ pub struct Config {
     pub mcp_transport_idle: Duration,
     /// The resolved `behavior.tab_close_after`, shared by retained-session/group cleanup
     /// and durable individual-tab cleanup so neither can close tabs before the chosen grace.
+    /// A finished-agent tab still on `about:blank` instead uses
+    /// `behavior.tab_blank_close_after`, the short failure-residue grace.
     pub session_retention: Duration,
     pub session_sweep_interval: Duration,
     pub replay_retention_days: u64,
@@ -979,6 +981,59 @@ mod tests {
                     assert_eq!(config.session_idle, Duration::from_secs(1_800));
                     assert!(config.behavior_ignored.is_empty());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_behavior_file_sets_the_blank_residue_grace_and_zero_disables_it() -> anyhow::Result<()> {
+        for mode in ["0", "1"] {
+            let defaults = load_native("{}", &[(HOSTED_MODE_ENV, mode)])?;
+            assert_eq!(
+                defaults.behavior.tab_blank_close_after,
+                Duration::from_secs(10 * 60)
+            );
+            for (value, expected_seconds) in [(1, 60), (10, 600), (0, 0)] {
+                let config = load_with_behavior_file(
+                    mode,
+                    &format!("[tabs]\nblank_close_after_minutes = {value}\n"),
+                )?;
+                assert!(
+                    config.behavior_ignored.is_empty(),
+                    "{:?}",
+                    config.behavior_ignored
+                );
+                assert_eq!(
+                    config.behavior.tab_blank_close_after,
+                    Duration::from_secs(expected_seconds),
+                    "mode={mode}, value={value}"
+                );
+                // The extra grace never moves the retention window.
+                assert_eq!(config.session_retention, defaults.session_retention);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_blank_residue_grace_is_reported_and_keeps_the_default() -> anyhow::Result<()> {
+        for mode in ["0", "1"] {
+            let defaults = load_native("{}", &[(HOSTED_MODE_ENV, mode)])?;
+            for value in ["-1", "1.5", "\"10\"", "true", "{}", "4_294_967_296"] {
+                let config = load_with_behavior_file(
+                    mode,
+                    &format!("[tabs]\nblank_close_after_minutes = {value}\n"),
+                )?;
+                assert_eq!(
+                    config.behavior.tab_blank_close_after, defaults.behavior.tab_blank_close_after,
+                    "{value}"
+                );
+                assert_eq!(config.behavior_ignored.len(), 1, "{value}");
+                assert_eq!(
+                    config.behavior_ignored[0].key,
+                    "tabs.blank_close_after_minutes"
+                );
             }
         }
         Ok(())

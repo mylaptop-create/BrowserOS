@@ -71,6 +71,17 @@ struct Fixture {
     preliminary_create: Option<(i64, String, Vec<Value>)>,
     /// D5: targets `Target.attachToTarget` must refuse as gone (dead preliminary tab).
     dead_targets: Vec<String>,
+    /// D7: whether `Browser.createTab` leaves the new tab as its window's active tab.
+    /// Default false — the GUI browser creates it dormant, and only a real Show
+    /// (an activation that changes the active tab) starts its renderer.
+    created_tab_active: bool,
+    /// D7: when set, `Page.enable` is answered only after *this* tab becomes active,
+    /// i.e. only after the Show it is waiting for. Unset releases on any switch.
+    enable_release_tab: Option<i64>,
+    /// D7 stale-id model: on the n-th `Browser.getTabInfo` read of the newest tab,
+    /// the create reply's tab id is dead — the reply resolves a different *live*
+    /// tab id (`tabId + delta`), as the GUI browser does after swapping the pair.
+    swap_newest_tab_on_read: Option<(usize, i64)>,
 }
 struct Native {
     state: Mutex<Fixture>,
@@ -171,6 +182,9 @@ impl Native {
                 tab_reads_failing: false,
                 preliminary_create: None,
                 dead_targets: Vec::new(),
+                created_tab_active: false,
+                enable_release_tab: None,
+                swap_newest_tab_on_read: None,
             }),
         })
     }
@@ -276,6 +290,37 @@ impl Native {
                 join_fixture_group(&mut state, id);
             }
         }
+        // D7 stale-id model: on the n-th info read of the newest tab the create reply's
+        // tab id is already dead, and the reply resolves the *live* tab id instead
+        // (`tabId + delta`) — the GUI browser's post-creation (tabId, targetId) swap.
+        let swapped = if method == "Browser.getTabInfo" && !state.tab_reads_failing {
+            match state.swap_newest_tab_on_read {
+                Some((remaining, delta)) => {
+                    let newest = state
+                        .tabs
+                        .iter()
+                        .filter_map(|tab| tab["tabId"].as_i64())
+                        .max();
+                    newest.and_then(|id| {
+                        if params.get("tabId").and_then(Value::as_i64) != Some(id) {
+                            return None;
+                        }
+                        if remaining <= 1 {
+                            state.swap_newest_tab_on_read = None;
+                            let tab = state.tabs.iter_mut().find(|tab| tab["tabId"] == id)?;
+                            tab["tabId"] = json!(id + delta);
+                            Some(tab.clone())
+                        } else {
+                            state.swap_newest_tab_on_read = Some((remaining - 1, delta));
+                            None
+                        }
+                    })
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let result = match method {
             "Browser.getProfiles" if state.missing_profiles => {
                 return Err(CdpError::Protocol {
@@ -296,7 +341,27 @@ impl Native {
                 if state.tab_reads_failing {
                     return Err(CdpError::SessionGone);
                 }
+                if let Some(tab) = swapped {
+                    return Ok(json!({"tab":tab}));
+                }
                 json!({"tab":state.tabs.iter().find(|tab|params.get("tabId").is_some_and(|id|*id == tab["tabId"]) || params.get("targetId").is_some_and(|id|*id == tab["targetId"])).ok_or(CdpError::SessionGone)?})
+            }
+            "Browser.activateTab" => {
+                // Real native: an id that resolves to no tab is refused (and the caller
+                // swallows it), which is exactly how an activation on a stale create-reply
+                // id leaves a tab dormant (D7, measured).
+                if !state.tabs.iter().any(|tab| {
+                    params.get("tabId").is_some_and(|id| *id == tab["tabId"])
+                        || params
+                            .get("targetId")
+                            .is_some_and(|id| *id == tab["targetId"])
+                }) {
+                    return Err(CdpError::Protocol {
+                        code: -32000,
+                        message: "No tab with given id".into(),
+                    });
+                }
+                json!({})
             }
             "Browser.getActiveTab" => {
                 if state.tab_reads_failing {
@@ -400,6 +465,8 @@ impl Native {
                     .get("url")
                     .cloned()
                     .unwrap_or_else(|| json!("about:blank"));
+                // D7: a background GUI creation is dormant until a real Show.
+                created["isActive"] = json!(state.created_tab_active);
                 if let Some((preliminary_id, preliminary_target, committed)) =
                     state.preliminary_create.take()
                 {
@@ -639,6 +706,54 @@ impl Native {
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// The D7 show model: activating a tab makes it its window's only active tab.
+    /// Returns whether that activation produced a real **Show** for the tab the
+    /// armed `Page.enable` hold is waiting on. Activating the tab that is already
+    /// active is a no-op (measured live: the renderer stays dormant), and an
+    /// activation naming an id no tab carries resolves nothing.
+    fn activate_fixture_tab(&self, params: &Value) -> bool {
+        let mut state = self.lock();
+        let by_tab = params.get("tabId").and_then(Value::as_i64);
+        let id = if let Some(id) = by_tab {
+            if !state.tabs.iter().any(|tab| tab["tabId"] == id) {
+                return false;
+            }
+            id
+        } else {
+            let Some(target) = params.get("targetId").and_then(Value::as_str) else {
+                return false;
+            };
+            let Some(id) = state
+                .tabs
+                .iter()
+                .find(|tab| tab["targetId"].as_str() == Some(target))
+                .and_then(|tab| tab["tabId"].as_i64())
+            else {
+                return false;
+            };
+            id
+        };
+        let window = state
+            .tabs
+            .iter()
+            .find(|tab| tab["tabId"] == id)
+            .and_then(|tab| tab["windowId"].as_i64());
+        let was_active = state
+            .tabs
+            .iter()
+            .find(|tab| tab["tabId"] == id)
+            .is_some_and(|tab| tab["isActive"].as_bool() == Some(true));
+        if let Some(window) = window {
+            // One active tab per window, so a switch always deactivates the other.
+            for tab in &mut state.tabs {
+                if tab["windowId"].as_i64() == Some(window) {
+                    tab["isActive"] = json!(tab["tabId"] == id);
+                }
+            }
+        }
+        !was_active && state.enable_release_tab.is_none_or(|want| want == id)
+    }
+
     async fn dispatch(
         &self,
         expected: Option<u64>,
@@ -682,6 +797,7 @@ impl Native {
                 .as_str()
                 .is_some_and(|id| id.starts_with("worker-"));
         if method == "Browser.activateTab"
+            && self.activate_fixture_tab(&params)
             && !self.page_enable_released.swap(true, Ordering::SeqCst)
         {
             let hold = self
@@ -4327,8 +4443,210 @@ async fn parallel_bound_opens_activate_tabs_before_session_setup() -> TestResult
     Ok(())
 }
 
-/// D5 regression (D4 attach-time swap): the reply pair is current through
-/// setup, then the tab pair is replaced while the load's attach is held and
+/// D7 regression (the measured root cause, on binary 7983ecd3…): a background
+/// created tab's renderer starts — and `Page.enable` is answered — only after a
+/// real WebContents **Show**. The attach must activate the agent-created page and
+/// confirm `isActive` by reading the tab back, and then the enable answers at
+/// once instead of burning the setup budget.
+#[tokio::test]
+async fn a_dormant_created_tab_is_activated_and_its_enable_answered() -> TestResult {
+    let native = Native::new();
+    let manager = PageManager::new(native.clone(), PageManagerHooks::default());
+    let page = manager.new_blank_page(NewPageOptions::default()).await?;
+    let created = native
+        .lock()
+        .tabs
+        .iter()
+        .filter_map(|tab| tab["tabId"].as_i64())
+        .max()
+        .ok_or("fixture has no tabs")?;
+    // The enable answers only after the created tab is really shown.
+    *native
+        .page_enable_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(tokio::sync::Notify::new()));
+    native.lock().enable_release_tab = Some(created);
+    let session = tokio::time::timeout(Duration::from_secs(3), manager.get_session(page))
+        .await
+        .map_err(|_| "timed out: Page.enable unanswered (the created tab was never activated)")??;
+    assert_eq!(session.url, "about:blank");
+    let activations = native.calls("Browser.activateTab");
+    assert_eq!(
+        activations.len(),
+        1,
+        "one activation, on the dormant tab: {activations:?}"
+    );
+    assert_eq!(activations[0].params["tabId"], json!(created));
+    assert!(
+        native.calls("Browser.getTabs").is_empty(),
+        "a dormant (not already active) tab needs no neighbour switch: {:?}",
+        native.calls("Browser.getTabs")
+    );
+    // The Show is confirmed by reading the tab back, never assumed from the reply.
+    let calls = native.lock().calls.clone();
+    let activated_at = calls
+        .iter()
+        .position(|call| call.method == "Browser.activateTab")
+        .ok_or("no activation recorded")?;
+    assert!(
+        calls[activated_at + 1..]
+            .iter()
+            .any(|call| call.method == "Browser.getTabInfo"
+                && call.params["tabId"] == json!(created)),
+        "the activation was confirmed with a getTabInfo read: {:?}",
+        &calls[activated_at..]
+    );
+    Ok(())
+}
+
+/// D7 regression (measured): `Browser.activateTab` on the tab that is *already*
+/// the active tab is a no-op — no Show, so the renderer stays dormant and the
+/// enable times out ("the tab only loads when I visit the browser"). The attach
+/// must step to a neighbour and back so the way back is a real switch, and
+/// confirm `isActive` afterwards.
+#[tokio::test]
+async fn an_already_active_tab_forces_a_neighbour_switch_first() -> TestResult {
+    let native = Native::new();
+    // Grouping/ownership effects often leave a created tab active before attach.
+    native.lock().created_tab_active = true;
+    let manager = PageManager::new(native.clone(), PageManagerHooks::default());
+    let page = manager.new_blank_page(NewPageOptions::default()).await?;
+    let created = native
+        .lock()
+        .tabs
+        .iter()
+        .filter_map(|tab| tab["tabId"].as_i64())
+        .max()
+        .ok_or("fixture has no tabs")?;
+    *native
+        .page_enable_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(tokio::sync::Notify::new()));
+    native.lock().enable_release_tab = Some(created);
+    tokio::time::timeout(Duration::from_secs(3), manager.get_session(page))
+        .await
+        .map_err(|_| "timed out: Page.enable unanswered (no neighbour switch happened)")??;
+    let activations = native.calls("Browser.activateTab");
+    assert_eq!(
+        activations.len(),
+        2,
+        "neighbour first, then ours: {activations:?}"
+    );
+    assert_ne!(
+        activations[0].params["tabId"],
+        json!(created),
+        "the first activation must come off the already active tab"
+    );
+    assert_eq!(activations[1].params["tabId"], json!(created));
+    let calls = native.lock().calls.clone();
+    let last_activation = calls
+        .iter()
+        .rposition(|call| call.method == "Browser.activateTab")
+        .ok_or("no activation recorded")?;
+    assert!(
+        calls[last_activation + 1..]
+            .iter()
+            .any(|call| call.method == "Browser.getTabInfo"
+                && call.params["tabId"] == json!(created)
+                && call.session.is_none()),
+        "the switch back was confirmed with an active read: {:?}",
+        &calls[last_activation..]
+    );
+    Ok(())
+}
+
+/// D7 regression: an adopted user tab is never focused, including on the retry
+/// paths — the old `(owned || attempt > 0)` at attach and the admitted retry
+/// activated whichever tab it had. A dead target forces both retries here.
+#[tokio::test]
+async fn an_adopted_page_is_never_activated_even_on_a_retry() -> TestResult {
+    struct Permit;
+    impl PageAdmission for Permit {
+        fn admit(&self, _: &PageInfo) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+    let native = Native::new();
+    let manager = PageManager::new(native.clone(), PageManagerHooks::default());
+    let adopted = manager
+        .list()
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("fixture has no tabs")?;
+    native
+        .lock()
+        .dead_targets
+        .push(adopted.target_id.as_str().to_owned());
+    assert!(
+        manager
+            .get_session_admitted(adopted.page_id.clone(), &Permit)
+            .await
+            .is_err(),
+        "a dead target is still refused"
+    );
+    assert!(
+        native.calls("Target.attachToTarget").len() >= 2,
+        "the retry paths ran: {:?}",
+        native.calls("Target.attachToTarget").len()
+    );
+    assert!(
+        native.calls("Browser.activateTab").is_empty(),
+        "an adopted user tab is never activated: {:?}",
+        native.calls("Browser.activateTab")
+    );
+    Ok(())
+}
+
+/// D7 regression (measured): the create reply's tab id can already be dead after
+/// the ~20 ms `(tabId, targetId)` pair swap, and activating it is silently
+/// swallowed — leaving the tab dormant. The attach must re-read the page and
+/// activate its *live* id.
+#[tokio::test]
+async fn a_stale_create_tab_id_is_replaced_by_a_fresh_one_before_activation() -> TestResult {
+    let native = Native::new();
+    let manager = PageManager::new(native.clone(), PageManagerHooks::default());
+    // Read 1 is the post-create readback; read 2 is the attach's refresh, and there
+    // the create reply's id no longer resolves: the reply names the live id.
+    native.lock().swap_newest_tab_on_read = Some((2, 100));
+    let page = manager.new_blank_page(NewPageOptions::default()).await?;
+    let stale = native
+        .lock()
+        .tabs
+        .iter()
+        .filter_map(|tab| tab["tabId"].as_i64())
+        .max()
+        .ok_or("fixture has no tabs")?;
+    let live = stale + 100;
+    *native
+        .page_enable_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(tokio::sync::Notify::new()));
+    native.lock().enable_release_tab = Some(live);
+    tokio::time::timeout(Duration::from_secs(3), manager.get_session(page))
+        .await
+        .map_err(|_| "timed out: Page.enable unanswered (activation used the stale id)")??;
+    let activations = native.calls("Browser.activateTab");
+    assert_eq!(
+        activations.len(),
+        1,
+        "exactly one activation: {activations:?}"
+    );
+    assert_eq!(
+        activations[0].params["tabId"],
+        json!(live),
+        "activation named the live tab id, not the create reply's dead one"
+    );
+    assert!(
+        native
+            .calls("Browser.activateTab")
+            .iter()
+            .all(|call| call.params["tabId"] != json!(stale)),
+        "the stale id was never activated"
+    );
+    Ok(())
+}
+
 /// a watcher listing runs concurrently. The handed-back id must resolve to
 /// the committed incarnation (single registry entry, no +1 duplicate);
 /// nothing is closed. The load's first attempt dies with the preliminary

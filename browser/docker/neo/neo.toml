@@ -26,6 +26,14 @@
 # individual-tab cleanup skips tabs that are active or still have a live owner.
 # close_after_minutes = 30
 
+# Shorter grace, in whole minutes (0 disables it), for one kind of cleanup
+# failure residue only: a finished agent's tab the browser still reports on
+# about:blank. Such a tab came from an open that never reached the page its task
+# wanted, so it holds nothing; without this it would sit on the strip for the
+# full close_after_minutes. Real pages always use close_after_minutes, and a tab
+# a live session still owns is never closed by either grace. The default is 10.
+# blank_close_after_minutes = 10
+
 # [scripts]
 # Whether BrowserOS's own page scripts that only touch the DOM (settle probes,
 # the agent pointer, element geometry, screenshot overlays) run in an isolated

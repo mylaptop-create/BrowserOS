@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::{sync::Mutex, time::sleep};
@@ -161,6 +161,89 @@ impl PageState {
     }
 }
 
+/// The placement a listing tab reports, captured while the reply is in hand so the
+/// swap rules below can tell which agent-created entry a replaced `(tabId, targetId)`
+/// pair may belong to. Blank tabs all share one url, so the window an entry was
+/// registered in has to travel with the tab that may take it.
+#[derive(Clone)]
+struct UnmatchedTab {
+    tab_id: TabId,
+    window_id: Option<WindowId>,
+    browser_profile_id: Option<BrowserProfileId>,
+    live_browser_context_id: Option<BrowserContextId>,
+}
+
+impl UnmatchedTab {
+    fn of(tab: &NativeTab) -> Self {
+        Self {
+            tab_id: TabId(tab.tab_id),
+            window_id: tab.window_id.map(WindowId),
+            browser_profile_id: tab.meta.browser_profile_id.clone(),
+            live_browser_context_id: tab.meta.live_browser_context_id.clone(),
+        }
+    }
+
+    /// Placement must not *differ*: an absent window/profile/context on either side
+    /// is not a different placement (native replies report these fields with
+    /// different completeness), a present-but-different one always is — the same
+    /// tolerance the D5 collapse branch uses. Both sides normally report `windowId`,
+    /// so this is also what keeps a blank tab of window A from taking window B's
+    /// entry; an absent window merely declines the swap (a new page id is allocated).
+    fn placement_compatible(&self, entry: &PageInfo) -> bool {
+        (self.window_id.is_none() || entry.window_id.is_none() || self.window_id == entry.window_id)
+            && (self.browser_profile_id.is_none()
+                || entry.browser_profile_id.is_none()
+                || self.browser_profile_id == entry.browser_profile_id)
+            && (self.live_browser_context_id.is_none()
+                || entry.live_browser_context_id.is_none()
+                || self.live_browser_context_id == entry.live_browser_context_id)
+    }
+
+    /// [`Self::placement_compatible`] between two listing tabs, used to count the
+    /// tabs still waiting for an entry in one tab's window.
+    fn same_placement_as(&self, other: &Self) -> bool {
+        (self.window_id.is_none() || other.window_id.is_none() || self.window_id == other.window_id)
+            && (self.browser_profile_id.is_none()
+                || other.browser_profile_id.is_none()
+                || self.browser_profile_id == other.browser_profile_id)
+            && (self.live_browser_context_id.is_none()
+                || other.live_browser_context_id.is_none()
+                || self.live_browser_context_id == other.live_browser_context_id)
+    }
+}
+
+/// Whether `entry` is the pre-swap form of an unmatched tab this reply reports under
+/// a replacement `(tabId, targetId)` pair: an agent-created entry whose *both* ids
+/// this reply has dropped, young enough that the reply may predate it.
+///
+/// Both ids absent from the reply is load-bearing: an entry whose tab or target is
+/// still listed belongs to a live tab (the hit path rebinds it there by tab id), and
+/// rebinding it here would strand that tab instead. The age guard is the same grace
+/// the prune path uses ([`PageState::created_at`]); `fresh_as_of` at/after
+/// `listing - 1` says the entry is newer than this reply, exactly as the D5 collapse
+/// branch requires. An older entry is a settled or closed tab, never a swap in
+/// progress, so it is never resurrected onto a fresh blank.
+fn is_swap_candidate(
+    state: &PageState,
+    page_id: &PageId,
+    entry: &PageInfo,
+    reply_targets: &HashSet<TargetId>,
+    reply_tab_ids: &HashSet<TabId>,
+    listing: u64,
+) -> bool {
+    state.agent_created.contains(page_id)
+        && !reply_targets.contains(&entry.target_id)
+        && !reply_tab_ids.contains(&entry.tab_id)
+        && state
+            .created_at
+            .get(page_id)
+            .is_some_and(|at| at.elapsed() < timeouts::ARRIVAL_READY_BUDGET)
+        && state
+            .fresh_as_of
+            .get(page_id)
+            .is_some_and(|&as_of| as_of >= listing.saturating_sub(1))
+}
+
 pub struct PageManager {
     cdp: Arc<dyn CdpConnection>,
     hooks: PageManagerHooks,
@@ -256,8 +339,9 @@ impl PageManager {
         self.creation_lock.lock().await
     }
 
-    /// The outer Issue 7 cap (see `open_gate`). Exposed for diagnostics
-    /// (`snapshot()`); acquisition goes through `acquire_open_slot`.
+    /// The outer Issue 7 cap (see `open_gate`). Exposed to the tests that pin the
+    /// cap's `snapshot()` diagnostics; acquisition goes through `acquire_open_slot`.
+    #[cfg(test)]
     pub(crate) fn open_gate(&self) -> &Arc<OpenGate> {
         &self.open_gate
     }
@@ -342,10 +426,13 @@ impl PageManager {
         // an earlier agent tab's `(tabId, targetId)` pair — neither key matches any
         // more, so the old entry is pruned and the tab gets a *new* page id, and the
         // id the agent is holding becomes `Unknown page N` while the tab is still on
-        // screen. The url is what survives that swap, so this reply's unmatched tabs
-        // are counted by url: a url carried by exactly one unmatched tab can only
-        // belong to the one agent-created entry that still holds it.
-        let mut unmatched_url_tabs: HashMap<String, Vec<TabId>> = HashMap::new();
+        // screen. The url is what survives that swap (the browser sometimes keeps the
+        // dead target only as a placeholder, so the live pair — never the zombie —
+        // must carry the entry's identity), and this reply's unmatched tabs are
+        // counted by url: a url carried by exactly one unmatched tab can only belong
+        // to the one agent-created entry that still holds it.
+        let reply_tab_ids: HashSet<TabId> = tabs.iter().map(|tab| TabId(tab.tab_id)).collect();
+        let mut unmatched_url_tabs: HashMap<String, Vec<UnmatchedTab>> = HashMap::new();
         for tab in tabs.iter().filter(|tab| {
             find_by_target(&state.pages, &TargetId(tab.target_id.clone())).is_none()
                 && find_by_tab(&state.pages, TabId(tab.tab_id)).is_none()
@@ -353,25 +440,106 @@ impl PageManager {
             unmatched_url_tabs
                 .entry(tab.url.clone())
                 .or_default()
-                .push(TabId(tab.tab_id));
+                .push(UnmatchedTab::of(tab));
         }
-        for tab_ids in unmatched_url_tabs.values_mut() {
-            tab_ids.sort_by_key(|id| id.0);
+        for group in unmatched_url_tabs.values_mut() {
+            group.sort_by_key(|tab| tab.tab_id);
         }
-        // Agent-created entries this reply no longer lists, per url, in page-id
-        // order. Pairing them with the unmatched tabs of the same url in creation
-        // order keeps a duplicated url deterministic (two chatgpt tabs, two ids).
+        // Agent-created entries this reply no longer lists, per url, in page-id order.
+        // Both of the entry's ids must be gone from the reply: an entry whose tab is
+        // still listed (under a changed target) is that live tab's — the hit path
+        // rebinds it by tab id — and is never an orphan to restore. Pairing the
+        // orphans with the unmatched tabs of the same url in creation order keeps a
+        // duplicated url deterministic (two chatgpt tabs, two ids).
         let mut orphan_entries_by_url: HashMap<String, Vec<PageId>> = HashMap::new();
         for (page_id, entry) in state.pages.iter() {
-            if state.agent_created.contains(page_id) && !reply_targets.contains(&entry.target_id) {
+            if state.agent_created.contains(page_id)
+                && !reply_targets.contains(&entry.target_id)
+                && !reply_tab_ids.contains(&entry.tab_id)
+            {
                 orphan_entries_by_url
                     .entry(entry.url.clone())
                     .or_default()
                     .push(page_id.clone());
             }
         }
-        for pages in orphan_entries_by_url.values_mut() {
-            pages.sort_by_key(|id| id.0);
+        for group in orphan_entries_by_url.values_mut() {
+            group.sort_by_key(|id| id.0);
+        }
+        // D-v6 (blank): every freshly created agent tab *is* `about:blank` while a
+        // sibling replaces its pair, so the identity that survives the swap is exactly
+        // the url the rule below excludes. It cannot identify one tab, though: every
+        // blank tab shares it. So bind a whole group at a time, and only inside one
+        // window: this reply's unmatched blank tabs and the in-grace blank entries
+        // must count the same, and each tab's window-compatible candidates must count
+        // the same as the tabs still waiting in that window. Every candidate passes
+        // the D5 grace (`is_swap_candidate`: young enough that this reply may predate
+        // it, both old ids gone from the reply, fresh since the previous listing), so
+        // an old or still-live entry is never resurrected onto a fresh blank. Any
+        // shortfall — a different window, an ambiguous unknown window, an exhausted
+        // budget — allocates a new page id exactly as before: a wrong rebind is worse
+        // than a duplicate id.
+        let mut blank_rebinds: HashMap<TabId, PageId> = HashMap::new();
+        if let Some(blank_tabs) = unmatched_url_tabs.get(BLANK_URL) {
+            let blank_candidates: Vec<PageId> = orphan_entries_by_url
+                .get(BLANK_URL)
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .filter(|page_id| {
+                    state.pages.get(&**page_id).is_some_and(|entry| {
+                        is_swap_candidate(
+                            &state,
+                            page_id,
+                            entry,
+                            &reply_targets,
+                            &reply_tab_ids,
+                            listing,
+                        )
+                    })
+                })
+                .cloned()
+                .collect();
+            if !blank_tabs.is_empty() && blank_tabs.len() == blank_candidates.len() {
+                let mut bound_entries: HashSet<PageId> = HashSet::new();
+                let mut bound_tabs: HashSet<TabId> = HashSet::new();
+                for tab in blank_tabs {
+                    if bound_tabs.contains(&tab.tab_id) {
+                        continue;
+                    }
+                    let candidates: Vec<&PageId> = blank_candidates
+                        .iter()
+                        .filter(|page_id| !bound_entries.contains(&**page_id))
+                        .filter(|page_id| {
+                            state
+                                .pages
+                                .get(&**page_id)
+                                .is_some_and(|entry| tab.placement_compatible(entry))
+                        })
+                        .collect();
+                    // Tabs still waiting for an entry in this tab's placement. A
+                    // missing window/profile on either side is tolerant (it widens
+                    // both sides together), while present-but-different windows never
+                    // meet here, so window A's blank can never take window B's entry.
+                    let peers: Vec<&UnmatchedTab> = blank_tabs
+                        .iter()
+                        .filter(|peer| !bound_tabs.contains(&peer.tab_id))
+                        .filter(|peer| tab.same_placement_as(peer))
+                        .collect();
+                    if candidates.is_empty() || candidates.len() != peers.len() {
+                        continue;
+                    }
+                    let Some(order) = peers.iter().position(|peer| peer.tab_id == tab.tab_id)
+                    else {
+                        continue;
+                    };
+                    let Some(entry) = candidates.get(order) else {
+                        continue;
+                    };
+                    blank_rebinds.insert(tab.tab_id, (*entry).clone());
+                    bound_entries.insert((*entry).clone());
+                    bound_tabs.insert(tab.tab_id);
+                }
+            }
         }
         for tab in tabs {
             let target_id = TargetId(tab.target_id.clone());
@@ -400,89 +568,65 @@ impl PageManager {
                 // required on both sides: this reply's only unmatched tab, and
                 // exactly one in-grace agent-created entry (registered at/after
                 // this listing was numbered, so the reply may predate it) whose
-                // target the reply does not contain and whose placement fits.
+                // ids the reply has dropped and whose placement fits.
                 // The rebind deliberately bypasses the hit path's `predates`
                 // skip: the entry is newer than this reply by construction.
-                let tab_window = tab.window_id.map(WindowId);
+                let tab_placement = UnmatchedTab::of(&tab);
                 let collapse: Vec<PageId> = if reply_misses == 1 {
                     state
                         .pages
                         .iter()
                         .filter(|(page_id, entry)| {
-                            state.agent_created.contains(*page_id)
-                                && !reply_targets.contains(&entry.target_id)
-                                && state
-                                    .created_at
-                                    .get(*page_id)
-                                    .is_some_and(|at| at.elapsed() < timeouts::ARRIVAL_READY_BUDGET)
-                                && state
-                                    .fresh_as_of
-                                    .get(*page_id)
-                                    .is_some_and(|&as_of| as_of >= listing.saturating_sub(1))
-                                && (entry.window_id.is_none()
-                                    || tab_window.is_none()
-                                    || entry.window_id == tab_window)
-                                && (entry.browser_profile_id.is_none()
-                                    || tab.meta.browser_profile_id.is_none()
-                                    || entry.browser_profile_id == tab.meta.browser_profile_id)
-                                && (entry.live_browser_context_id.is_none()
-                                    || tab.meta.live_browser_context_id.is_none()
-                                    || entry.live_browser_context_id
-                                        == tab.meta.live_browser_context_id)
+                            is_swap_candidate(
+                                &state,
+                                page_id,
+                                entry,
+                                &reply_targets,
+                                &reply_tab_ids,
+                                listing,
+                            ) && tab_placement.placement_compatible(entry)
                         })
                         .map(|(page_id, _)| page_id.clone())
                         .collect()
                 } else {
                     Vec::new()
                 };
-                // D-v6: the url rule (see the pre-pass). Only when this reply holds
-                // exactly one unmatched tab for this url, so a duplicate url can
-                // never bind an entry to the wrong tab.
+                // D-v6: the url rules (see the pre-pass). Blank tabs are paired only
+                // by the window-scoped group computed there — every blank tab carries
+                // the same url, so one url can never identify a single tab. Any other
+                // url pairs only when this reply's unmatched tabs and the orphan
+                // entries of that url count the same (non-zero), so a duplicate url
+                // can never bind an entry to the wrong tab; the dead-target placeholder
+                // is already excluded from the orphan set, which is why the live pair
+                // is preferred over a zombie one.
                 let collapse: Vec<PageId> = if !collapse.is_empty() {
                     collapse
+                } else if tab.url == BLANK_URL {
+                    blank_rebinds
+                        .get(&TabId(tab.tab_id))
+                        .cloned()
+                        .into_iter()
+                        .collect()
                 } else if !tab.url.is_empty()
-                    && tab.url != crate::pages::BLANK_URL
-                    && unmatched_url_tabs.get(&tab.url).is_some_and(|tabs| {
-                        tabs.len() == orphan_entries_by_url.get(&tab.url).map_or(0, Vec::len)
+                    && unmatched_url_tabs.get(&tab.url).is_some_and(|group| {
+                        !group.is_empty()
+                            && group.len()
+                                == orphan_entries_by_url.get(&tab.url).map_or(0, Vec::len)
                     })
-                    && unmatched_url_tabs
-                        .get(&tab.url)
-                        .is_some_and(|tabs| !tabs.is_empty())
                 {
                     let order = unmatched_url_tabs
                         .get(&tab.url)
-                        .and_then(|tabs| tabs.iter().position(|id| id.0 == tab.tab_id))
+                        .and_then(|group| {
+                            group
+                                .iter()
+                                .position(|unmatched| unmatched.tab_id == TabId(tab.tab_id))
+                        })
                         .unwrap_or(0);
-                    let want = orphan_entries_by_url
+                    orphan_entries_by_url
                         .get(&tab.url)
                         .and_then(|pages| pages.get(order).cloned())
                         .into_iter()
-                        .collect::<Vec<PageId>>();
-                    want
-                } else if false {
-                    state
-                        .pages
-                        .iter()
-                        .filter(|(page_id, entry)| {
-                            // The entry's old target may still be listed as a zombie
-                            // (the browser keeps a placeholder after replacing the
-                            // pair), so a match on the *url* is the identity that
-                            // survives: prefer the live duplicate over the dead one.
-                            state.agent_created.contains(*page_id)
-                                && entry.url == tab.url
-                                && (entry.window_id.is_none()
-                                    || tab_window.is_none()
-                                    || entry.window_id == tab_window)
-                                && (entry.browser_profile_id.is_none()
-                                    || tab.meta.browser_profile_id.is_none()
-                                    || entry.browser_profile_id == tab.meta.browser_profile_id)
-                                && (entry.live_browser_context_id.is_none()
-                                    || tab.meta.live_browser_context_id.is_none()
-                                    || entry.live_browser_context_id
-                                        == tab.meta.live_browser_context_id)
-                        })
-                        .map(|(page_id, _)| page_id.clone())
-                        .collect()
+                        .collect::<Vec<PageId>>()
                 } else {
                     Vec::new()
                 };
@@ -600,7 +744,15 @@ impl PageManager {
         // renderer that missed the first activation usually answers after the retry's
         // activate; a genuinely dead one is still bounded, never retried four times.
         let mut setup_retries = 0u8;
+        // Ownership is the creation receipt (the same bit `attach_with_epoch`
+        // reads): only a page this caller opened may ever be focused. An
+        // adopted user tab must not be activated, not even on a retry.
+        let owned = self.is_agent_created(&page_id).await;
+        // Whether the attach about to run already paid more than one setup
+        // enable; a fully spent budget is not replayed below.
+        let spent = AtomicBool::new(false);
         for attempt in 0..4u8 {
+            spent.store(false, Ordering::SeqCst);
             let before = match self
                 .refresh_with_epoch(page_id.clone(), guard.clone())
                 .await
@@ -610,25 +762,25 @@ impl PageManager {
                 Err(err) => return Err(err),
             };
             admission.admit(&before)?;
-            if attempt > 0 {
+            if attempt > 0 && owned {
                 // D-v6k (measured): a tab whose pair was replaced — or whose creation
                 // markers a listing dropped — is dormant, and no session command is
                 // answered until the tab is activated. Only the retry path pays for
-                // this: activate the page's *fresh* tab id, bounded and best-effort,
-                // exactly like `attach_with_epoch` does for agent-created pages.
+                // this, and only for the page this caller created: an adopted user tab
+                // is never focused, on any path. `before` was read in this iteration, so
+                // it names the tab's *current* id — the create reply's id may already be
+                // stale after the `(tabId, targetId)` pair swap.
                 let activation =
                     ProtocolSession::root(self.cdp.clone()).with_epoch_guard(guard.clone());
-                let _ = tokio::time::timeout(
-                    timeouts::TAB_ACTIVATION_TIMEOUT,
-                    activation.send::<_, Value>(
-                        "Browser.activateTab",
-                        json!({ "tabId": before.tab_id.0 }),
-                    ),
-                )
-                .await;
+                let _ = self.activate_for_show(&activation, &before, false).await;
             }
             let session_id = match self
-                .attach_with_epoch(before.target_id.clone(), page_id.clone(), guard.clone())
+                .attach_with_epoch_budget(
+                    before.target_id.clone(),
+                    page_id.clone(),
+                    guard.clone(),
+                    Some(&spent),
+                )
                 .await
             {
                 Ok(session_id) => session_id,
@@ -640,11 +792,18 @@ impl PageManager {
                     .await;
                     continue;
                 }
-                Err(err) if setup_timeout(&err) && setup_retries < 1 => {
+                Err(err)
+                    if setup_timeout(&err)
+                        && setup_retries < 1
+                        && !spent.load(Ordering::SeqCst) =>
+                {
                     // A dormant renderer (GUI tab whose activation lost the race to a
                     // pair swap) answers nothing, not even Page.enable. Only setup
                     // enables ran, so one full re-admission is safe; the retry path
-                    // activates the fresh tab before attaching.
+                    // activates the fresh tab before attaching. Once the attach has
+                    // already paid its forced-switch retry or a second attach the
+                    // budget is spent: re-admitting here would multiply it (the 4×5 s
+                    // shape that made one open cost 20-25 s).
                     setup_retries += 1;
                     last = Some(err);
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -1549,13 +1708,27 @@ impl PageManager {
         page_id: PageId,
         guard: Option<crate::connection::EpochGuard>,
     ) -> Result<SessionId, CoreError> {
+        self.attach_with_epoch_budget(target_id, page_id, guard, None)
+            .await
+    }
+
+    /// [`Self::attach_with_epoch`], optionally reporting through `spent`
+    /// whether this call paid more than one setup enable (a forced-switch
+    /// retry, or a second attach). The admitted acquisition reads it so one
+    /// dormant renderer cannot be charged the whole budget twice.
+    async fn attach_with_epoch_budget(
+        &self,
+        target_id: TargetId,
+        page_id: PageId,
+        guard: Option<crate::connection::EpochGuard>,
+        spent: Option<&AtomicBool>,
+    ) -> Result<SessionId, CoreError> {
         self.ensure_connected_with_epoch(guard.as_ref()).await?;
-        let (cached, owned, tab_id) = {
+        let (cached, owned) = {
             let state = self.state.lock().await;
             (
                 state.sessions.get(&target_id).cloned(),
                 state.agent_created.contains(&page_id),
-                state.pages.get(&page_id).map(|info| info.tab_id),
             )
         };
         if let Some(cached) = cached {
@@ -1613,40 +1786,43 @@ impl PageManager {
         let root = ProtocolSession::root(self.cdp.clone()).with_epoch_guard(guard.clone());
         // D7 (instrumented local run, E5h hang face): on the GUI browser a
         // background-created tab's renderer does not start — and no session
-        // command (Page.enable first) is ever answered — until the tab is
-        // activated. Raw-CDP probe: attach replies, Page.enable /
-        // Runtime.evaluate all time out; after `Browser.activateTab` the
-        // same attach answers instantly. Agent-created tabs only (never a
-        // user's adopted tab: activation would steal focus), best-effort
-        // and bounded: browsers without the native method error at once
-        // and are ignored, exactly as before this call existed.
+        // command (Page.enable first) is ever answered — until the tab gets a
+        // real WebContents **Show**. `Browser.activateTab` is the only lever
+        // that produces one (see `show_created_tab`), and only for agent-created
+        // tabs: an adopted user tab is never focused, on any attempt.
         //
         // D-v5: the activation can itself lose the race with the tab
         // replacement the GUI performs right after creation (and heavy SPAs
         // like Gemini/ChatGPT answered `no session with given id` even on a
         // sequential open). Retry the whole (activate -> attach -> enable)
-        // sequence once with the same bounds so a transiently dead session
-        // recovers instead of surfacing to the caller; a second failure is
-        // returned typed, still in seconds, never hanging.
+        // sequence once so a transiently dead session recovers instead of
+        // surfacing to the caller; a second failure is returned typed, still in
+        // seconds, never hanging.
+        //
+        // Budget shape, from the measurement that a Show answers the enable in
+        // milliseconds: a timeout is never "slow", it means no Show happened.
+        // So: activate + confirm before the first enable, one forced
+        // neighbour->ours switch and one Page.enable retry after a timeout,
+        // then one re-attach with a single enable. An *unconfirmed* activation
+        // gets just that single enable and stops — nothing would thaw the
+        // renderer, so a larger budget only costs the caller time.
         let mut last_err: Option<CoreError> = None;
         let mut ready: Option<(SessionId, ProtocolSession)> = None;
-        for attempt in 0..2u8 {
-            // D-v6h (measured): inside a concurrent batch the browser lists the new
-            // tab before its target is instantiated, so `Target.attachToTarget`
-            // answers `No target with given id` at once. Activating the tab is what
-            // instantiates it. The first attempt keeps the strict focus policy
-            // (agent-created pages only); the retry — which only runs after that
-            // failed — may activate whenever a tab id is known.
-            if (owned || attempt > 0)
-                && let Some(tab_id) = tab_id
-            {
-                let activation_root = root.clone();
-                let _ = tokio::time::timeout(timeouts::TAB_ACTIVATION_TIMEOUT, async move {
-                    let _: Result<Value, CoreError> = activation_root
-                        .send("Browser.activateTab", json!({ "tabId": tab_id.0 }))
-                        .await;
-                })
+        let mut shown = owned
+            && self
+                .show_created_tab(&root, &page_id, guard.clone(), false)
                 .await;
+        // How many `Page.enable`s this attach has sent; more than one means the
+        // setup budget is spent (the admitted acquisition must not replay it).
+        let mut page_enables = 0u8;
+        for attempt in 0..2u8 {
+            if attempt > 0 && owned {
+                // A re-attach is a second chance for a replaced pair, not another
+                // wait: ours is the active tab by now, so only a forced switch
+                // produces the Show that thaws it.
+                shown = self
+                    .show_created_tab(&root, &page_id, guard.clone(), true)
+                    .await;
             }
             let attach: Result<target::AttachToTargetResult, CoreError> = root
                 .send(
@@ -1669,33 +1845,53 @@ impl PageManager {
             // D7: bound the setup enables well under the 60 s CDP request
             // timeout. An unanswered enable is a dormant/dead renderer (see
             // the activation note above); surface it as a `Timeout`, never
-            // `SessionGone`: the retry loop above re-attaches on any enable
-            // failure, but `SessionGone`'s text also matches
+            // `SessionGone`: `SessionGone`'s text also matches
             // `incarnation_is_stale`, which made the admitted acquisition
-            // loop retry this already-paid budget 4x (and navigation treat a
+            // loop retry this already-paid budget (and navigation treat a
             // timeout as a refusal). Only a real browser refusal — which
             // arrives as `SessionGone` from the protocol — may retry there.
             let mut enabled = true;
+            let mut switch_retried = false;
             for method in ["Page.enable", "DOM.enable"] {
-                match tokio::time::timeout(
-                    timeouts::SESSION_SETUP_TIMEOUT,
-                    session.send::<_, Value>(method, json!({})),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => {
-                        last_err = Some(err);
-                        enabled = false;
-                        break;
+                loop {
+                    if method == "Page.enable" {
+                        page_enables += 1;
                     }
-                    Err(_) => {
-                        last_err = Some(CoreError::Cdp(browseros_cdp::CdpError::Timeout {
-                            method: method.to_string(),
-                        }));
-                        enabled = false;
-                        break;
+                    match tokio::time::timeout(
+                        timeouts::SESSION_SETUP_TIMEOUT,
+                        session.send::<_, Value>(method, json!({})),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => break,
+                        failure => {
+                            last_err = Some(match failure {
+                                Ok(Err(err)) => err,
+                                _ => CoreError::Cdp(browseros_cdp::CdpError::Timeout {
+                                    method: method.to_string(),
+                                }),
+                            });
+                            // A timeout after a confirmed Show means the renderer
+                            // went back to sleep, and a dormant renderer answers
+                            // nothing no matter how long the bound is. The lever
+                            // is another real switch (ours is the active tab
+                            // now), then one more Page.enable. Exactly once.
+                            if method == "Page.enable" && owned && shown && !switch_retried {
+                                switch_retried = true;
+                                shown = self
+                                    .show_created_tab(&root, &page_id, guard.clone(), true)
+                                    .await;
+                                if shown {
+                                    continue;
+                                }
+                            }
+                            enabled = false;
+                            break;
+                        }
                     }
+                }
+                if !enabled {
+                    break;
                 }
             }
             if enabled {
@@ -1714,6 +1910,18 @@ impl PageManager {
                 ),
             )
             .await;
+            if owned && !shown {
+                // Unconfirmed activation: the renderer was never given a Show, so
+                // a second attach would only repeat the same unanswered enable.
+                // Fail typed now; the admitted retry (fresh id) gets one more
+                // chance that does not multiply this budget.
+                break;
+            }
+        }
+        if let Some(spent) = spent
+            && page_enables > 1
+        {
+            spent.store(true, Ordering::SeqCst);
         }
         let (session_id, session) = match ready {
             Some(pair) => pair,
@@ -1770,6 +1978,134 @@ impl PageManager {
             callback(session, page_id, session_id.clone()).await?;
         }
         Ok(session_id)
+    }
+
+    /// Activates the page this caller created so its renderer starts, and
+    /// confirms that a real Show happened (see [`Self::activate_for_show`]).
+    ///
+    /// The page is re-read first, and its *current* tab id is used: the create
+    /// reply's id can already be stale when the GUI browser swapped the
+    /// `(tabId, targetId)` pair ~20 ms after creation, and activating a dead id
+    /// is silently swallowed by the browser — leaving the tab dormant. If the
+    /// read fails, activation is skipped rather than sent on a remembered id.
+    async fn show_created_tab(
+        &self,
+        root: &ProtocolSession,
+        page_id: &PageId,
+        guard: Option<crate::connection::EpochGuard>,
+        force_switch: bool,
+    ) -> bool {
+        let fresh = match self.refresh_with_epoch(page_id.clone(), guard).await {
+            Ok(Some(info)) => info,
+            _ => return false,
+        };
+        self.activate_for_show(root, &fresh, force_switch).await
+    }
+
+    /// D7 (measured on the GUI browser): only a real WebContents **Show**
+    /// starts (or thaws) a background-created tab's renderer. Until it happens
+    /// no session command is answered, and `Page.enable` times out at any
+    /// generous bound. `Browser.activateTab` is the only lever that produces a
+    /// Show on this fork — `Page.bringToFront` is not found at root, and
+    /// `Target.activateTarget` does nothing on a tab a DevTools client is
+    /// attached to. Two measured traps this exists for:
+    ///
+    /// - activating the tab that is *already* the active tab is a no-op, so a
+    ///   grouping/ownership pass that left our tab active never shows it (the
+    ///   "the tab only loads when I visit the browser" face). One step to a
+    ///   neighbour and back makes the way back a real switch.
+    /// - an activation that names a stale tab id is answered without a Show.
+    ///   Callers pass info read moments ago, never a remembered id.
+    ///
+    /// Returns whether `Browser.getTabInfo` reported the tab active afterwards,
+    /// i.e. whether a Show may be trusted to have happened. Agent-created pages
+    /// only: callers must have checked ownership.
+    async fn activate_for_show(
+        &self,
+        root: &ProtocolSession,
+        info: &PageInfo,
+        force_switch: bool,
+    ) -> bool {
+        let tab_id = info.tab_id;
+        if force_switch || info.is_active {
+            // Activating an already active tab produces no Show. A neighbour is
+            // what makes the switch real; in a single-tab window there is no
+            // neighbour, so no Show can be forced and the caller must not trust
+            // the enable budget.
+            let Some(neighbour) = self.show_switch_neighbour(root, info).await else {
+                return false;
+            };
+            let switched = tokio::time::timeout(
+                timeouts::TAB_ACTIVATION_TIMEOUT,
+                root.send::<_, Value>("Browser.activateTab", json!({ "tabId": neighbour })),
+            )
+            .await;
+            if matches!(switched, Ok(Ok(_))) {
+                // Let the browser commit the neighbour's Show, so coming back is
+                // a second real activation rather than the same no-op.
+                sleep(timeouts::TAB_SWITCH_SETTLE).await;
+            }
+        }
+        let _ = tokio::time::timeout(
+            timeouts::TAB_ACTIVATION_TIMEOUT,
+            root.send::<_, Value>("Browser.activateTab", json!({ "tabId": tab_id.0 })),
+        )
+        .await;
+        self.confirm_tab_active(root, tab_id).await
+    }
+
+    /// Polls `Browser.getTabInfo` (bounded, ~1.5 s) for the tab's `isActive`
+    /// after an activation. The activation reply alone proves nothing: an
+    /// activation of the already active tab, or one naming a stale id, is
+    /// answered by the browser without a Show (D7, measured).
+    async fn confirm_tab_active(&self, root: &ProtocolSession, tab_id: TabId) -> bool {
+        let read = async {
+            loop {
+                match root
+                    .send::<_, NativeTabReply>("Browser.getTabInfo", json!({ "tabId": tab_id.0 }))
+                    .await
+                {
+                    Ok(reply) if reply.tab.tab_id == tab_id.0 && reply.tab.is_active => {
+                        return true;
+                    }
+                    _ => sleep(timeouts::TAB_ACTIVATION_CONFIRM_POLL).await,
+                }
+            }
+        };
+        tokio::time::timeout(timeouts::TAB_ACTIVATION_CONFIRM_TIMEOUT, read)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The tab to step to so that coming back to ours is a real switch (D7):
+    /// same window as ours, not ours, not hidden. A tab that is not the
+    /// window's active one is preferred, since it cannot be what the person is
+    /// looking at — the flip back is then all they would see. When the only
+    /// other tab is theirs it is still used: one step back beats a tab that
+    /// never loads.
+    async fn show_switch_neighbour(&self, root: &ProtocolSession, own: &PageInfo) -> Option<i64> {
+        let window = own.window_id?;
+        let tabs = tokio::time::timeout(
+            timeouts::SESSION_SETUP_TIMEOUT,
+            root.send::<_, NativeTabs>("Browser.getTabs", json!({ "windowId": window.0 })),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let others: Vec<_> = tabs
+            .tabs
+            .into_iter()
+            .filter(|tab| {
+                tab.tab_id != own.tab_id.0
+                    && tab.window_id.is_none_or(|id| id == window.0)
+                    && !tab.is_hidden
+            })
+            .collect();
+        others
+            .iter()
+            .find(|tab| !tab.is_active)
+            .or_else(|| others.first())
+            .map(|tab| tab.tab_id)
     }
 
     async fn ensure_connected_with_epoch(
@@ -1966,6 +2302,17 @@ mod tests {
             "isHidden": false,
             "windowId": 3
         })
+    }
+
+    fn tab_at(tab_id: u64, target_id: &str, url: &str, window_id: i64) -> Value {
+        let mut tab = tab_json(tab_id, target_id);
+        tab["url"] = json!(url);
+        tab["windowId"] = json!(window_id);
+        tab
+    }
+
+    fn blank_tab_json(tab_id: u64, target_id: &str, window_id: i64) -> Value {
+        tab_at(tab_id, target_id, crate::pages::BLANK_URL, window_id)
     }
 
     fn attach_responses() -> Vec<(&'static str, Value)> {
@@ -3043,6 +3390,267 @@ mod tests {
                 .await
                 .map(|info| info.target_id.0.clone()),
             Some(String::from("target-live"))
+        );
+        Ok(())
+    }
+
+    /// D-v6: a sibling open replaces an agent tab's `(tabId, targetId)` pair while
+    /// the tab is still about:blank. The url survives the swap, but every blank tab
+    /// shares it, so the swap is paired as one in-grace, same-window group: the
+    /// agent's original page id stays resolvable and no duplicate entry is allocated.
+    #[tokio::test]
+    async fn a_blank_tab_swapped_by_a_sibling_keeps_its_original_page_id()
+    -> Result<(), Box<dyn Error>> {
+        let connection = TestConnection::new([(
+            "Browser.getTabs",
+            json!({ "tabs": [
+                blank_tab_json(9, "target-9", 3),
+                tab_at(8, "target-8", "https://example.com", 3),
+            ]}),
+        )]);
+        let manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+        let creation = manager
+            .adopt_created(
+                blank_tab_json(7, "target-7", 3),
+                crate::pages::BLANK_URL,
+                epoch_guard_for(connection.as_ref(), crate::PageId(1)),
+            )
+            .await?;
+        let original = creation.original.page_id.clone();
+        {
+            // A session cached under the pre-swap target dies with the tab it
+            // described; the rebind must drop it exactly as the hit path does.
+            let mut state = manager.state.lock().await;
+            state.sessions.insert(
+                crate::TargetId(String::from("target-7")),
+                browseros_cdp::SessionId(String::from("session-7")),
+            );
+        }
+
+        let listed = manager.list().await?;
+        let rebound = manager
+            .get_info(original.clone())
+            .await
+            .ok_or("the original page id must still resolve after the swap")?;
+        assert_eq!(rebound.tab_id, crate::TabId(9));
+        assert_eq!(rebound.target_id.0, "target-9");
+        assert_eq!(rebound.url, crate::pages::BLANK_URL);
+        assert!(
+            !manager
+                .state
+                .lock()
+                .await
+                .sessions
+                .contains_key(&crate::TargetId(String::from("target-7"))),
+            "the stale target's cached session is dropped"
+        );
+        assert!(
+            listed.iter().any(|page| page.page_id == original),
+            "the swapped tab is listed under its original id: {listed:?}"
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|page| page.tab_id == crate::TabId(9))
+                .count(),
+            1,
+            "one physical tab keeps exactly one entry: {listed:?}"
+        );
+        assert_eq!(
+            manager.known_page_ids().await.len(),
+            2,
+            "the sibling's own tab is the only other entry"
+        );
+        assert!(manager.is_agent_created(&original).await);
+        Ok(())
+    }
+
+    /// Two blank windows cannot cross-pair even though the url group counts match:
+    /// each tab takes only a candidate registered in its own window. The tab ids
+    /// are ordered against the windows so a global order-only pairing would swap
+    /// them, and the assertions pin the window-scoped result.
+    #[tokio::test]
+    async fn two_blank_entries_in_two_windows_are_not_cross_paired() -> Result<(), Box<dyn Error>> {
+        let connection = TestConnection::new([(
+            "Browser.getTabs",
+            json!({ "tabs": [
+                blank_tab_json(9, "target-9", 4),
+                blank_tab_json(10, "target-10", 3),
+            ]}),
+        )]);
+        let manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+        manager
+            .adopt_created(
+                blank_tab_json(7, "target-7", 3),
+                crate::pages::BLANK_URL,
+                epoch_guard_for(connection.as_ref(), crate::PageId(1)),
+            )
+            .await?;
+        manager
+            .adopt_created(
+                blank_tab_json(8, "target-8", 4),
+                crate::pages::BLANK_URL,
+                epoch_guard_for(connection.as_ref(), crate::PageId(2)),
+            )
+            .await?;
+
+        manager.list().await?;
+        let window_three = manager
+            .get_info(crate::PageId(1))
+            .await
+            .ok_or("the window-3 entry must still resolve")?;
+        let window_four = manager
+            .get_info(crate::PageId(2))
+            .await
+            .ok_or("the window-4 entry must still resolve")?;
+        assert_eq!(
+            window_three.tab_id,
+            crate::TabId(10),
+            "the window-3 entry takes the window-3 tab"
+        );
+        assert_eq!(window_three.window_id, Some(crate::WindowId(3)));
+        assert_eq!(
+            window_four.tab_id,
+            crate::TabId(9),
+            "the window-4 entry takes the window-4 tab"
+        );
+        assert_eq!(window_four.window_id, Some(crate::WindowId(4)));
+        Ok(())
+    }
+
+    /// A swap sighted after `ARRIVAL_READY_BUDGET` is not a commit in progress: the
+    /// entry belongs to a settled or closed tab, so the fresh blank gets a new page
+    /// id and the old entry is left alone (its tab stays the old one).
+    #[tokio::test]
+    async fn a_blank_entry_older_than_the_arrival_budget_is_not_rebound()
+    -> Result<(), Box<dyn Error>> {
+        let connection = TestConnection::new([(
+            "Browser.getTabs",
+            json!({ "tabs": [blank_tab_json(9, "target-9", 3)] }),
+        )]);
+        let manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+        manager
+            .adopt_created(
+                blank_tab_json(7, "target-7", 3),
+                crate::pages::BLANK_URL,
+                epoch_guard_for(connection.as_ref(), crate::PageId(1)),
+            )
+            .await?;
+        {
+            use std::time::{Duration, Instant};
+            let mut state = manager.state.lock().await;
+            state.created_at.insert(
+                crate::PageId(1),
+                Instant::now() - crate::timeouts::ARRIVAL_READY_BUDGET - Duration::from_secs(1),
+            );
+            // Older than the coming listing in age but not in listing number: this
+            // pins the budget guard, not the prune.
+            state.fresh_as_of.insert(crate::PageId(1), 1);
+        }
+
+        let listed = manager.list().await?;
+        let old = manager
+            .get_info(crate::PageId(1))
+            .await
+            .ok_or("the aged entry stays cached, unlisted")?;
+        assert_eq!(old.tab_id, crate::TabId(7), "the old entry is not rebound");
+        assert_eq!(
+            listed.len(),
+            1,
+            "only the fresh blank is listed: {listed:?}"
+        );
+        assert_eq!(listed[0].tab_id, crate::TabId(9));
+        assert_ne!(
+            listed[0].page_id,
+            crate::PageId(1),
+            "the fresh blank gets a new page id, never the aged entry's"
+        );
+        Ok(())
+    }
+
+    /// A page the caller closed is gone from the registry, so a later blank tab is
+    /// a new tab, not its resurrection: the closed id stays unknown and the new
+    /// blank gets its own id.
+    #[tokio::test]
+    async fn a_closed_blank_page_is_not_resurrected_by_a_new_blank_tab()
+    -> Result<(), Box<dyn Error>> {
+        let connection = TestConnection::new([
+            ("Browser.closeTab", json!({})),
+            (
+                "Browser.getTabs",
+                json!({ "tabs": [blank_tab_json(9, "target-9", 3)] }),
+            ),
+        ]);
+        let manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+        manager
+            .adopt_created(
+                blank_tab_json(7, "target-7", 3),
+                crate::pages::BLANK_URL,
+                epoch_guard_for(connection.as_ref(), crate::PageId(1)),
+            )
+            .await?;
+        manager.close(crate::PageId(1)).await?;
+        assert!(manager.get_info(crate::PageId(1)).await.is_none());
+
+        let listed = manager.list().await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].tab_id, crate::TabId(9));
+        assert_ne!(
+            listed[0].page_id,
+            crate::PageId(1),
+            "a closed page id is never rebound to a new blank"
+        );
+        assert!(manager.get_info(crate::PageId(1)).await.is_none());
+        Ok(())
+    }
+
+    /// The non-blank url rule (kept as-is while the blank group was added): two
+    /// unmatched tabs of one duplicated url pair with the two orphan entries of
+    /// that url in tab-id order against page-id order, deterministically.
+    #[tokio::test]
+    async fn a_duplicated_url_pair_is_paired_in_id_order() -> Result<(), Box<dyn Error>> {
+        let connection = TestConnection::new([(
+            "Browser.getTabs",
+            json!({ "tabs": [
+                tab_json(10, "target-10"),
+                tab_json(9, "target-9"),
+            ]}),
+        )]);
+        let manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+        manager
+            .adopt_created(
+                tab_json(7, "target-7"),
+                "https://example.com",
+                epoch_guard_for(connection.as_ref(), crate::PageId(1)),
+            )
+            .await?;
+        manager
+            .adopt_created(
+                tab_json(8, "target-8"),
+                "https://example.com",
+                epoch_guard_for(connection.as_ref(), crate::PageId(2)),
+            )
+            .await?;
+
+        manager.list().await?;
+        let first = manager
+            .get_info(crate::PageId(1))
+            .await
+            .ok_or("the first entry must resolve")?;
+        let second = manager
+            .get_info(crate::PageId(2))
+            .await
+            .ok_or("the second entry must resolve")?;
+        assert_eq!(first.tab_id, crate::TabId(9), "first id <-> first tab id");
+        assert_eq!(
+            second.tab_id,
+            crate::TabId(10),
+            "second id <-> second tab id"
+        );
+        assert_eq!(
+            manager.known_page_ids().await.len(),
+            2,
+            "no duplicate is allocated for either tab"
         );
         Ok(())
     }

@@ -116,6 +116,20 @@ async fn group_is_open(ctx: &ToolCtx, group_id: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether the caller's explicit group id is already gone, so the page should open
+/// ungrouped and the reply's note explains why.
+///
+/// The promise is the note the reply already carries. Only a view without a scope can
+/// prove the id is gone: its `Browser.getTabGroups` listing is the whole browser, so an
+/// id missing from it names no live group. A bound view's listing is filtered to its own
+/// profile and eligible windows, so an id missing there may belong to another scope;
+/// that request keeps its typed refusal *before* any tab is made, which is the raw
+/// policy's fail-before-dispatch guarantee (and avoids telling a scoped caller a group
+/// is closed when it is merely out of its scope).
+fn explicit_group_is_stale(unbound: bool, group_is_open: Option<bool>) -> bool {
+    unbound && group_is_open == Some(false)
+}
+
 fn handler<'a>(
     raw: serde_json::Value,
     ctx: &'a ToolCtx,
@@ -176,7 +190,30 @@ fn handler<'a>(
                     browser_context_id: None,
                     tab_group_id,
                 };
-                let opened = match ctx.browser.open_page(url, options(group.id.clone())).await {
+                // Whether the caller's explicit group was open before this open. Only
+                // an id the caller's own listing cannot see, in a view that sees every
+                // group, opens without the group: that id is genuinely gone. A bound
+                // view cannot tell "closed" from "another scope", so it keeps the typed
+                // refusal core raises before any tab is created.
+                let explicit_group_was_open = match args
+                    .group_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|group| !group.is_empty())
+                {
+                    Some(group_id) => Some(group_is_open(ctx, group_id).await),
+                    None => None,
+                };
+                let stale_explicit = explicit_group_is_stale(
+                    ctx.browser.binding().is_none(),
+                    explicit_group_was_open,
+                );
+                let requested = if stale_explicit {
+                    None
+                } else {
+                    group.id.clone()
+                };
+                let opened = match ctx.browser.open_page(url, options(requested)).await {
                     Err(error) if super::page_creation::retry_ungrouped(&group, &error) => {
                         ctx.browser.open_page(url, options(None)).await?
                     }
@@ -215,7 +252,16 @@ fn handler<'a>(
                 // Claw-server hooks key ownership/grouping off this "page" field, so the result
                 // stays a success whatever the load did: the tab is open either way.
                 let mut data = json!({ "page": page.page_id.0 });
-                let mut opened_line = format!("opened page {}", page.page_id.0);
+                // An open against a windowless profile may have created a window; the page id
+                // alone cannot say so, and a window that appears silently reads as a bug.
+                let created_window = ctx
+                    .browser
+                    .created_default_window()
+                    .filter(|window| page.window_id == Some(*window));
+                let mut opened_line = created_window.map_or_else(
+                    || format!("opened page {}", page.page_id.0),
+                    |window| format!("opened page {} in new window {}", page.page_id.0, window.0),
+                );
                 match opened.load {
                     Some(Ok(outcome)) if outcome.download => {
                         opened_line.push_str(&format!(
@@ -266,7 +312,7 @@ fn format_page_line(page: &browseros_core::pages::PageInfo) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DESCRIPTION, TabsAction, TabsArgs};
+    use super::{DESCRIPTION, TabsAction, TabsArgs, explicit_group_is_stale};
     use serde_json::json;
 
     /// An agent that no longer holds the id has only the listing to find it in,
@@ -317,5 +363,18 @@ mod tests {
     fn unknown_fields_are_still_rejected() {
         let result = serde_json::from_value::<TabsArgs>(json!({ "action": "new", "hidden": true }));
         assert!(result.is_err_and(|error| error.to_string().contains("hidden")));
+    }
+
+    /// A scoped caller's filtered listing cannot prove an explicit id is closed, so a
+    /// bound view keeps its refusal; only a view that sees every group degrades.
+    #[test]
+    fn only_an_unscoped_view_treats_a_missing_explicit_group_as_stale() {
+        assert!(explicit_group_is_stale(true, Some(false)));
+        assert!(!explicit_group_is_stale(false, Some(false)));
+        // A group still open before the open is passed through in either view.
+        assert!(!explicit_group_is_stale(true, Some(true)));
+        assert!(!explicit_group_is_stale(false, Some(true)));
+        // An unreadable listing answers open, so it never degrades.
+        assert!(!explicit_group_is_stale(true, None));
     }
 }

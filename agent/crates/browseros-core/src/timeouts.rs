@@ -12,12 +12,32 @@ pub const RECONNECT_MAX_RETRIES: usize = 3;
 /// (D7): a root-level `Browser.activateTab` answers at browser level; the
 /// bound only stops an exotic browser from stalling attach on it.
 pub const TAB_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long to wait for `Browser.getTabInfo` to report the tab active after
+/// `Browser.activateTab` (D7, measured): a dormant background tab's renderer
+/// starts only on a real WebContents **Show**, and an activation that is a
+/// no-op (the tab was already active) or that names a stale tab id is
+/// answered *without* producing one. So the Show is confirmed by reading the
+/// tab back, never assumed from the activation reply, and an unconfirmed
+/// activation must not be followed by the full enable budget.
+pub const TAB_ACTIVATION_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Poll interval for the confirmation read above. Small: a Show lands in
+/// milliseconds (measured: `Page.enable` answers in 3 ms after one), so a
+/// confirmation that needs more than one beat is already the slow face.
+pub const TAB_ACTIVATION_CONFIRM_POLL: Duration = Duration::from_millis(50);
+/// How long a forced switch leaves the strip on the neighbour tab before
+/// switching back to ours (D7, measured): activating the tab that is already
+/// active is a no-op, so coming back must start from a *different* active
+/// tab. The pause lets the browser commit the neighbour's Show first.
+pub const TAB_SWITCH_SETTLE: Duration = Duration::from_millis(200);
 /// How long session setup (`Page.enable` / `DOM.enable`) on a freshly
 /// attached target may wait for the renderer to answer (D7). The GUI
-/// browser defers renderer start for background-created tabs until the
-/// tab is activated, so an unanswered enable means a dead-or-dormant
-/// session, not a slow one: fail in seconds (as `SessionGone`, so a
-/// navigation retries attach once) instead of outwaiting the caller.
+/// browser defers renderer start for a background-created tab until a real
+/// WebContents **Show** happens (`Browser.activateTab` on a tab that is not
+/// already active is the only lever that produces one), so an unanswered
+/// enable means a dead-or-dormant session, not a slow one: fail in seconds
+/// (as `SessionGone`, so a navigation retries attach once) instead of
+/// outwaiting the caller. The attach path bounds its whole enable budget to
+/// one attempt per attach plus one forced-switch retry.
 pub const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WAIT_FOR_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WAIT_FOR_CONNECTION_POLL: Duration = Duration::from_millis(50);

@@ -89,6 +89,7 @@ impl AppRuntime {
                                         &state.browser,
                                         crate::clock::now_epoch_ms(),
                                         state.config.session_retention,
+                                        state.config.behavior.tab_blank_close_after,
                                     )
                                     .await
                                     {

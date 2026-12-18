@@ -73,19 +73,45 @@ Rollback: keep `versions/0.0.105` intact and flip `current_version` +
 - `CLAW_SESSION_SWEEP_INTERVAL_MS=20000`, `NEO_OPEN_QUEUE_TIMEOUT_MS=180000`.
 - `KillMode=mixed`, `TimeoutStopSec=120s` (survives Chromium child processes on restart).
 - `neo.toml`: `grouping = "auto"` (must stay `auto`; `explicit` silently disables default
-  session groups), `close_after_minutes = 1440`, `[run] wall_timeout_seconds = 180`.
+  session groups), `close_after_minutes = 1440`, `blank_close_after_minutes = 10`
+  (failed-open residue; `0` disables), `[run] wall_timeout_seconds = 180`.
 - Chromium `Preferences`: `session.restore_on_startup = 1` so tabs survive restarts
   (edit only while the service is stopped).
 
 ## Known residuals
 
-- **Cold-session opens**: fixed 2026-12-17. A brand-new session's `Page.enable` timeout
-  now gets one admission-level retry (activate + attach); cold stress went 1/12 → 12/12
-  (max 2.9 s) and gates stayed 7/7 · 3/3 · 5/5.
-- **Tab-group colour off-by-one** (blue→grey, red→blue, green→red) lives in the Chromium
-  CDP handler, outside this tree; a contract test pins the behaviour so it cannot regress
-  silently.
-- **C3** (close tab on failed bound open) is parked by design: safety tests pin
-  "nothing is closed"; the orphan sweep (20 s interval, 1440 min retention) reaps leaks.
+- **Background-tab dormancy**: fixed 2026-12-19. A background-created tab's renderer
+  starts only on a real WebContents **Show**, and `Browser.activateTab` is the only lever
+  in this fork (a no-op when the tab is already active, which grouping often leaves it).
+  Attach now re-reads for a fresh tab id, activates agent-created pages only, confirms
+  `isActive`, forces a neighbour→ours switch when already active, retries `Page.enable`
+  once after a Show and caps the budget at 3 enables. Measured: `Page.enable` in 3 ms
+  after a Show vs 8–25 s+ timeouts before. Adopted/user tabs are never activated.
+- **Blank failure residue**: failed opens used to leave `about:blank` tabs for the full
+  24 h retention; `tabs.blank_close_after_minutes` (default 10, `0` off) closes them
+  after a short grace. Live-owned, active and real-page tabs are never candidates.
+- **Page ids across the pair swap**: `tabs new` used to hand back ids that became
+  `Unknown page N` after the ~20 ms `(tabId,targetId)` swap. Blank tabs now rebind to
+  the original id through a window-partitioned, count-equal, in-grace pairing; ambiguity
+  always allocates. Group ids are re-read and re-resolved by unique title + members.
+- **Parallel agents**: `BROWSEROS_SERIAL_OPENS=1` still holds the creation lock across the
+  load, so creations remain serialized (a structural cap of 1). The 25–41 s stalls that
+  used to hold that lock are gone (fast Shows + no failed-open residue), and the open gate
+  is still keyed by profile rather than transport session, so fairness across agents is
+  FIFO. Measure with `scripts/neo/bench/bench_parallel.py`.
+- **Stray windows**: raw `Target.createTarget {newWindow:true}` is refused; a
+  momentarily ineligible profile window answers `window_unavailable` instead of creating
+  one; creation is profile-keyed single-flight and the reply names the window; closing
+  the last window of a profile with foreign tabs is refused.
+- **C3** (close tab on failed bound open) stays parked by design: safety tests pin
+  "nothing is closed"; the blank-residue pass handles the leak instead.
+- **Tab-group colours** are exact on the current build: all nine colours round-trip
+  through create and update (9/9 sequential, 3/3 concurrent creates). Create resolves the
+  live group id first, verifies each update against a fresh listing instead of trusting
+  the update reply, and the host prefers an explicit stored colour over the agent-slug
+  default when it adopts a group. An earlier "shift" report came from a bench that
+  compared a colour it never sent. The contract test's exact-colour assertions remain a
+  guard (older fork builds did map blue→grey).
 - MCP `download` tool: prefer clicking the link or navigating to the file URL; the tool's
   event-stream path is fixed here but the UI path is still the more reliable one.
+
