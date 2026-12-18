@@ -30,10 +30,12 @@ function parseGroupId(text: string): string {
  * point. Do not loosen them to "any colour" (or skip them) until the
  * handler behind `Browser.createTabGroup`/`updateTabGroup` is fixed.
  */
+function findGroupLine(text: string, groupId: string): string | undefined {
+  return text.split('\n').find((entry) => entry.includes(`[${groupId}]`))
+}
+
 function groupLine(text: string, groupId: string): string {
-  const line = text
-    .split('\n')
-    .find((entry) => entry.includes(`[${groupId}]`))
+  const line = findGroupLine(text, groupId)
   if (!line) {
     throw new Error(`group ${groupId} missing from: ${text.slice(0, 400)}`)
   }
@@ -50,6 +52,48 @@ function expectGroupColor(
   const line = groupLine(text, groupId)
   if (!line.includes(`(${color})`)) {
     throw new Error(`${context}: group ${groupId} is not (${color}): ${line}`)
+  }
+}
+
+/**
+ * The page ids one group lists on its own line
+ * (`[<id>] "<title>" (<color>) pages: 12, 13`, `pages: (none)` when empty),
+ * or `undefined` when the group is absent from `text`. Read from that group's
+ * line alone: pages of a neighbouring group never count for this one.
+ */
+function groupPageIds(text: string, groupId: string): number[] | undefined {
+  const line = findGroupLine(text, groupId)
+  const match = line?.match(/pages: ([0-9]+(?:, [0-9]+)*|\(none\))\s*$/)
+  if (!match) return undefined
+  return match[1] === '(none)' ? [] : match[1].split(', ').map(Number)
+}
+
+/**
+ * Fails unless `groupId`'s own line names `title` and lists exactly the
+ * `expected` pages. Title and membership both come off that one line, so a
+ * same-titled or same-pages neighbour cannot stand in for this group.
+ */
+function expectGroup(
+  text: string,
+  groupId: string,
+  title: string,
+  expectedPages: number[],
+  context: string,
+): void {
+  const line = groupLine(text, groupId)
+  if (!line.includes(`"${title}"`)) {
+    throw new Error(`${context}: group ${groupId} is not "${title}": ${line}`)
+  }
+  const pages = groupPageIds(text, groupId)
+  if (pages === undefined) {
+    throw new Error(`${context}: group ${groupId} lists no pages: ${line}`)
+  }
+  const want = [...expectedPages].sort((a, b) => a - b)
+  const got = [...pages].sort((a, b) => a - b)
+  if (got.join(',') !== want.join(',')) {
+    throw new Error(
+      `${context}: group ${groupId} holds pages [${got.join(', ')}], expected [${want.join(', ')}]: ${line}`,
+    )
   }
 }
 
@@ -258,33 +302,44 @@ export const tabsCases: ContractCase[] = [
       // list read-back for each of blue/red/green: `createTabGroup`
       // auto-assigns a colour, so the requested one only survives if the
       // tool applies it to the new group. Fresh pages per colour keep the
-      // groups independent of one another.
+      // groups independent of one another, and each group gets its own title
+      // so an assertion can only be reading the group this round created.
       for (const color of ['blue', 'red', 'green'] as const) {
-        const pageA = await ctx.openPage(ctx.fixture('/links.html'))
-        const pageB = await ctx.openPage(ctx.fixture('/form.html'))
+        const title = `contract-group-${color}`
+        const pages = [
+          await ctx.openPage(ctx.fixture('/links.html')),
+          await ctx.openPage(ctx.fixture('/form.html')),
+        ]
         const created = expectOk(
           await ctx.mcp.callTool('tab_groups', {
             action: 'create',
-            pages: [pageA, pageB],
-            title: 'contract-group',
+            pages,
+            title,
             color,
           }),
           'tab_groups create',
         )
         const groupId = parseGroupId(created)
         expectGroupColor(created, groupId, color, 'tab_groups create reply')
-        const list = expectOk(
-          await ctx.mcp.callTool('tab_groups', { action: 'list' }),
-        )
-        if (!list.includes('contract-group')) {
-          throw new Error(`created group missing from list: ${list}`)
-        }
-        if (!list.includes(groupId)) {
-          throw new Error(
-            `created group id ${groupId} missing from list: ${list}`,
+        // Creating a group is only worth a case if the pages it was given
+        // became its members: the reply's group must list exactly them.
+        expectGroup(created, groupId, title, pages, 'tab_groups create reply')
+        // Group effects settle after the reply, so read back until this
+        // group's own line lists both pages, then pin identity and
+        // membership to that line.
+        let list = ''
+        await waitUntil(async () => {
+          list = expectOk(
+            await ctx.mcp.callTool('tab_groups', { action: 'list' }),
+            'tab_groups list',
           )
-        }
+          const listed = groupPageIds(list, groupId)
+          return (
+            listed !== undefined && pages.every((page) => listed.includes(page))
+          )
+        }, `group "${title}" to list both of its pages`)
         expectGroupColor(list, groupId, color, 'tab_groups create list')
+        expectGroup(list, groupId, title, pages, 'tab_groups create list')
       }
     },
   },
