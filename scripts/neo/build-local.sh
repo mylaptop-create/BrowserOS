@@ -4,10 +4,10 @@
 # Override the paths below via environment before running.
 set -euo pipefail
 
-: "${RUSTUP_HOME:=/media/yash/UbuntuData/rustup-neo}"
-: "${CARGO_HOME:=/media/yash/UbuntuData/cargo-neo}"
-: "${CARGO_TARGET_DIR:=/media/yash/UbuntuData/neo108-target}"
-: "${TMPDIR:=/media/yash/UbuntuData/neo108-tmp}"
+: "${RUSTUP_HOME:=/media/yash/UbuntuData/Github/_neo/rustup}"
+: "${CARGO_HOME:=/media/yash/UbuntuData/Github/_neo/cargo}"
+: "${CARGO_TARGET_DIR:=/media/yash/UbuntuData/Github/_neo/target}"
+: "${TMPDIR:=/media/yash/UbuntuData/Github/_neo/tmp}"
 export RUSTUP_HOME CARGO_HOME CARGO_TARGET_DIR TMPDIR
 export PATH="$CARGO_HOME/bin:$PATH"
 export CARGO_INCREMENTAL=0
