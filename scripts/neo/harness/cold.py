@@ -35,8 +35,12 @@ def main():
         c = Client()
         try:
             c.init()
+            # The read error is returned as data (not thrown) so the created page id is still
+            # known: every iteration closes its tab, pass or fail, and never leaks an orphan
+            # tab into the shared window (leaked tabs are what made later cold runs fail).
             v = parse_value(c.run(
-                'const p = await browser.open(%s); const t = await p.read();'
+                'let p; try { p = await browser.open(%s); } catch (e) { return { err: String(e).slice(0, 90) }; }\n'
+                'let t; try { t = await p.read(); } catch (e) { return { id: p.id, err: "read failed: " + String(e).slice(0, 80) }; }\n'
                 'return { id: p.id, head: String(t).slice(0, 20) };' % json.dumps(url)
             ))
             ok = isinstance(v, dict) and bool(v.get("head"))
@@ -51,12 +55,16 @@ def main():
                     second = True
                 except Exception:  # noqa: BLE001
                     second = False
+            if pid:
                 try:
                     c.call("tabs", {"action": "close", "page": pid})
                 except Exception:  # noqa: BLE001
                     pass
-            rows.append({"i": i, "site": url.split("//")[1][:26], "ok": ok,
-                         "second": second, "ms": int((time.time() - t0) * 1000)})
+            row = {"i": i, "site": url.split("//")[1][:26], "ok": ok,
+                   "second": second, "ms": int((time.time() - t0) * 1000)}
+            if not ok and isinstance(v, dict) and v.get("err"):
+                row["err"] = v["err"]
+            rows.append(row)
         except Exception as e:  # noqa: BLE001
             rows.append({"i": i, "site": url.split("//")[1][:26], "ok": False,
                          "ms": int((time.time() - t0) * 1000), "err": str(e)[:70]})

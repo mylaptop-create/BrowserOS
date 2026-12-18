@@ -6,6 +6,7 @@ Exit code 0 = all requested gates passed.
 """
 import argparse
 import json
+import re
 import os
 import sys
 import time
@@ -135,17 +136,30 @@ def parallel(c, items):
     return parse_value(c.run(code))
 
 
+def _close(c, pid):
+    """Best-effort close so a gate never leaks its page into the shared window."""
+    if not pid:
+        return
+    try:
+        c.call("tabs", {"action": "close", "page": pid})
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def gate_seq(c):
     res = []
     for name, url in SEQ_SITES:
         t0 = time.time()
+        pid = None
         try:
             v = open_and_read(c, url)
             ok = isinstance(v, dict) and v.get("head")
+            pid = v.get("id") if isinstance(v, dict) else None
             res.append({"site": name, "ok": bool(ok), "ms": int((time.time() - t0) * 1000)})
         except Exception as e:  # noqa: BLE001
             res.append({"site": name, "ok": False, "ms": int((time.time() - t0) * 1000),
                         "err": str(e)[:90]})
+        _close(c, pid)
     return res
 
 
@@ -155,8 +169,11 @@ def gate_par(c, items, label):
         rows = parallel(c, items)
     except Exception as e:  # noqa: BLE001
         rows = [{"i": i, "ok": False, "err": str(e)[:70]} for i in range(len(items))]
-    return [{"site": items[r.get("i", 0)][0], "ok": bool(r.get("ok")),
-             "err": r.get("err")} for r in rows], int((time.time() - t0) * 1000)
+    out = [{"site": items[r.get("i", 0)][0], "ok": bool(r.get("ok")),
+            "err": r.get("err")} for r in rows]
+    for r in rows:
+        _close(c, r.get("id"))
+    return out, int((time.time() - t0) * 1000)
 
 
 def main():
@@ -181,9 +198,10 @@ def main():
             report["gates"][g] = {"rows": rows, "ms": ms,
                                   "passed": sum(r["ok"] for r in rows), "total": len(rows)}
 
-    blanks = [p for p in c.tabs().get("pages", []) if p.get("url") == "about:blank"]
-    report["blanks"] = len(blanks)
-    report["tabs"] = len(c.tabs().get("pages", []))
+    tab_text = c.tabs().get("text", "")
+    tab_lines = re.findall(r"^\[(\d+)\] (\S+)", tab_text, re.M)
+    report["blanks"] = sum(1 for _, url in tab_lines if url.startswith("about:blank"))
+    report["tabs"] = len(tab_lines)
 
     ok_all = all(v["passed"] == v["total"] for v in report["gates"].values())
     report["all_pass"] = ok_all

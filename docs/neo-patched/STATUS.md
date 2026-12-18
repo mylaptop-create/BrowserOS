@@ -1,8 +1,8 @@
 # Status board — BrowserOS neo patched `0.0.108`
 
-Last updated: 2026-12-18 · branch `neo/0.0.108-patched` (HEAD `9264332ef`) · installed binary sha `6a8343c1568c210a187c526b…`
-(previous verified live binary `cb54e6e55384…`; live re-gate for `6a8343c1…` deliberately not recorded — the
-run was stopped by request before producing results. Unit/integration evidence below is current.)
+Last updated: 2026-12-18 · branch `neo/0.0.108-patched` (HEAD `3b300280a`) · installed binary sha `7983ecd3db35fe5c…`
+(HEAD + low-severity fixes `54784000b`, `354530b05`). Live-verified on this binary: gates 7/7 · 3/3 · 5/5,
+cold 12/12 (max 3.7 s), live download 1.9 s; rollback `0.0.105` untouched.
 
 Legend: ✅ fixed & verified live · 🧪 fixed, unit/integration green, live re-gate pending ·
 ⛔ known residual (tracked) · 🅿️ parked by design
@@ -28,7 +28,7 @@ Legend: ✅ fixed & verified live · 🧪 fixed, unit/integration green, live re
 
 | # | Issue | State |
 |---|---|---|
-| 13 | Cold-session open under multi-agent contention: `Page.enable` timeout ~22 s | ✅ fixed & verified live — one admission-level setup-timeout retry + detach; cold stress 1/12 → 12/12 (max 2.9 s), gates 7/7 · 3/3 · 5/5 on sha `cb54e6e5…` |
+| 13 | Cold-session open under multi-agent contention: `Page.enable` timeout ~22 s | ✅ fixed & verified live — one admission-level setup-timeout retry + detach; cold stress 12/12 (max 3.7 s, second-read 12/12), gates 7/7 · 3/3 · 5/5, live download 1.9 s on sha `7983ecd3…` (2026-12-18, clean window). Harness now closes its pages: leaked orphans from earlier harness runs had crowded the window to ~42 tabs and caused the 0/12–4/12 runs (not a binary regression) |
 | 14 | Tab-group colour off-by-one (blue→grey, red→blue, green→red) | ⛔ Chromium CDP handler, outside this tree; live contract test pins it |
 | 15 | C3: close tab on failed bound open | 🅿️ parked — safety tests pin "nothing closed"; orphan sweep covers leaks |
 | 16 | MCP `download` tool | ✅ re-fixed & unit-pinned — start (60 s) vs completion (30 min) bounds, pre-click queue drain, tentative-GUID replacement, download events mirrored to the broadcast (playwright watcher no longer blinded) |
@@ -43,6 +43,13 @@ Legend: ✅ fixed & verified live · 🧪 fixed, unit/integration green, live re
 | 25 | Receipt removed before fallible reinsert | ✅ `replace_created_page`: guard checked and the swap done under one write lock, so a refusal keeps the old pin |
 | 26 | Group-join retry aborts early on retryable `Ok(None)` | ✅ retryable join + `Ok(None)` resolution now re-polls freshness and spends the 5-attempt budget instead of failing the open |
 | 27 | Stale window carried across rebind | ✅ a window is carried only for the same tab id; unit-pinned (new tab, same tab, real move) |
+| 28 | Task summary declared before promotion lost on the stateless path | ✅ summary moved onto `Session` (set/pending/take), flushed after a successful resolution, follows a successor; legacy copy kept for sustain-after-reap; fresh-service test |
+| 29 | `tabs list` replaced its hidden-count message with "(no open pages)" | ✅ an empty view keeps the listing tool's own text (the only place the outside-scope count exists); "(no open pages)" only when no text at all; tested |
+| 30 | Ephemeral mint could silently replace a live session (blind `insert`) | ✅ both mint points go through `publish_minted`/`entry()`: occupied id warns, gives back the conversation label and returns the owning session; tests both persist modes |
+| 31 | Sweep queried the tab ledger past queued writes | ✅ `drain_writes()` FIFO barrier immediately before the narrowed ledger read; regression test with a still-queued claim |
+| 32 | Degraded cockpit dropped help-waiting pageless sessions | ✅ bounded `help_waiting_until` on the session (set on request, refreshed per chunk, capped by the registry, cleared on end); the degraded filter keeps them; tests at query and session level |
+| 33 | `tabs` hidden count disclosed other profiles'/tasks' totals | ✅ counted from `hidden_in_other_windows` (same profile/context, eligible window excluded by the pin; 0 unbound); visible projection unchanged; test both directions |
+| 34 | Tab-group contract case could not tell membership | ✅ unique `contract-group-<color>` titles + exact page-set membership on the group's own line, create reply and list read-back; Biome/tsc clean |
 
 ## Environment notes
 
@@ -52,3 +59,8 @@ Legend: ✅ fixed & verified live · 🧪 fixed, unit/integration green, live re
   `~/.config/browser-claw/.browseros/config.json`.
 - Never start the browser by hand; one `systemctl --user restart` at a time, never
   back-to-back.
+- A finished task's tabs are *retained* (by design), and every MCP session gets its own
+  group, so a harness that does not close its pages fills the shared window: ~40 tabs
+  included, cold opens stall at ~43 s on `Page.enable` and replacement races increase
+  (`page_target_changed`, `Unknown page`). `gates.py` and `cold.py` now close every page
+  they open (cold also on failure) and `gates.py` counts tabs from the listing text.
