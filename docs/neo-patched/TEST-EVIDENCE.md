@@ -4,11 +4,15 @@ Binary under test: `browseros-claw-server` sha256 `cb54e6e5538499207bf8794d9a6ab
 (2026-12-17 build; previous 2026-12-16 build was `79f05ef5…`).
 Version marker: `browseros-claw-server-version=0.0.108;`
 
+Installed binary (2026-12-18): `6a8343c1568c210a187c526b05daaf96113616ca…` (HEAD `9264332ef`).
+Its live gates/cold run was stopped by request before completing, so the *live* gate evidence
+below still belongs to `cb54e6e55384…` (HEAD `26c5f8f00`); the Rust suites are current.
+
 ## Rust suites (local, 2026-12-17)
 
 | Suite | Result |
 |---|---|
-| `cargo test -p browseros-core --lib` | **486 passed**, 0 failed |
+| `cargo test -p browseros-core --lib` | **489 passed**, 0 failed (2026-12-17, +3 audit regressions) |
 | `cargo test -p browseros-mcp --lib` | **272 passed**, 0 failed |
 | `cargo test -p claw-server --lib` | **1052 passed**, 0 failed |
 | `cargo test -p claw-server --test canonical_routes` | **53 passed**, 0 failed |

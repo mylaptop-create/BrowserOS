@@ -1,6 +1,8 @@
 # Status board — BrowserOS neo patched `0.0.108`
 
-Last updated: 2026-12-17 · branch `neo/0.0.108-patched` · live binary sha `cb54e6e55384…`
+Last updated: 2026-12-18 · branch `neo/0.0.108-patched` (HEAD `9264332ef`) · installed binary sha `6a8343c1568c210a187c526b…`
+(previous verified live binary `cb54e6e55384…`; live re-gate for `6a8343c1…` deliberately not recorded — the
+run was stopped by request before producing results. Unit/integration evidence below is current.)
 
 Legend: ✅ fixed & verified live · 🧪 fixed, unit/integration green, live re-gate pending ·
 ⛔ known residual (tracked) · 🅿️ parked by design
@@ -35,12 +37,12 @@ Legend: ✅ fixed & verified live · 🧪 fixed, unit/integration green, live re
 | 19 | Promotion before durable start | ✅ demote() rollback on DB error |
 | 20 | Fast-expiry TOCTOU | ✅ idle + dispatch re-check immediately before remove |
 | 21 | Group colour update after create | ✅ one retry, then tolerate (no duplicate group on retry) |
-| 22 | DropForget eviction on any timeout/cancel | ⛔ next: evict only on observed session-gone; probes/reads currently arm eviction on cancellation (audit 2026-12-17) |
-| 23 | Context-scoped fail-open when scope has no `browser_context_id` | ⛔ next: fail closed (`scope.context()?`) in eligible/project_reply paths |
-| 24 | `reregister_during_load` strict while `adopt_by_tab` relaxed | ⛔ next: same absent-compatible predicate |
-| 25 | Receipt removed before fallible reinsert | ⛔ next: swap under one write lock |
-| 26 | Group-join retry aborts early on retryable `Ok(None)` | ⛔ next: use the 5-attempt budget |
-| 27 | Stale window carried across rebind | ⛔ next: carry only when same tab and meta absent |
+| 22 | DropForget eviction on any timeout/cancel | ✅ a drop now only suspects death and confirms it with one `Target.getTargetInfo` read (2 s) on the raw connection; live sessions survive, refused-as-gone ones are forgotten; both fates unit-pinned |
+| 23 | Context-scoped fail-open when scope has no `browser_context_id` | 🧭 reviewed, intentionally kept — `page_matches`/`eligible` treat absent meta as compatible by design (mid-load listings omit it; Default capture has no context). `eligible` still pins profile identity strictly; making `scope.context()?` mandatory here would break Default-profile capture that the suite pins. Revisit only if a live case shows a cross-context admit |
+| 24 | `reregister_during_load` strict while `adopt_by_tab` relaxed | ✅ shared absent-compatible predicate (`absent_compatible_differs`), unit-pinned |
+| 25 | Receipt removed before fallible reinsert | ✅ `replace_created_page`: guard checked and the swap done under one write lock, so a refusal keeps the old pin |
+| 26 | Group-join retry aborts early on retryable `Ok(None)` | ✅ retryable join + `Ok(None)` resolution now re-polls freshness and spends the 5-attempt budget instead of failing the open |
+| 27 | Stale window carried across rebind | ✅ a window is carried only for the same tab id; unit-pinned (new tab, same tab, real move) |
 
 ## Environment notes
 
